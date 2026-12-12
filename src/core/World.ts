@@ -3061,8 +3061,10 @@ export class NedoWorld implements World {
         if (world.gpu) {
           const rig = world.gpu.getRigidPipeline();
           if (rig) {
-            const states = await rig.readBodyStatesNow(world._stepCount, world._simTime);
+            // The readback captures the current topology. A later rebuild can
+            // reassign rec.index before the staging buffer finishes mapping.
             const b = rec.index * 16;
+            const states = await rig.readBodyStatesNow(world._stepCount, world._simTime);
             return {
               position: [states[b], states[b + 1], states[b + 2]],
               rotation: [states[b + 4], states[b + 5], states[b + 6], states[b + 7]],

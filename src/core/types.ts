@@ -789,7 +789,10 @@ export interface RigidBody {
   /** Synchronous non-blocking world angular velocity [wx, wy, wz] in rad/s. */
   getAngularVelocity(out?: Float32Array | [number, number, number]): [number, number, number];
 
-  /** Explicit async readback of exact GPU (or CPU) pose and velocity. */
+  /**
+   * Explicit async readback of exact GPU (or CPU) pose and velocity.
+   * The snapshot is taken when called, so a later topology change does not change its body.
+   */
   readState(): Promise<{
     position: [number, number, number];
     rotation: [number, number, number, number];
