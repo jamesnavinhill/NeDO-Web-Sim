@@ -61,6 +61,58 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
     expect(result.vx).toBeCloseTo(1, 4);
   });
 
+  test('a pending explicit rigid snapshot cannot rewind subsequent pose and velocity writes', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu', rigid: true, gravity: [0, 0, 0] });
+      try {
+        const body = world.addRigidBody({ position: [1, 0, 0] });
+        await body.readState();
+        const pending = body.readState();
+        body.setTransform([5, 0, 0], [0, 0, 1, 0]);
+        body.setVelocity([2, 0, 0], [0, 3, 0]);
+        const old = await pending;
+        const cached = {
+          position: Array.from(body.getPosition()), rotation: Array.from(body.getRotation()),
+          linearVelocity: Array.from(body.getLinearVelocity()), angularVelocity: Array.from(body.getAngularVelocity()),
+        };
+        return { old, cached, exactNow: await body.readState() };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(result.old.position).toEqual([1, 0, 0]);
+    expect(result.old.linearVelocity).toEqual([0, 0, 0]);
+    expect(result.cached).toEqual({
+      position: [5, 0, 0], rotation: [0, 0, 1, 0], linearVelocity: [2, 0, 0], angularVelocity: [0, 3, 0],
+    });
+    expect(result.exactNow).toEqual(result.cached);
+  });
+
+  test('an older automatic rigid readback still refreshes unchanged bodies after a teleport', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu', rigid: true, gravity: [0, 0, 0], fixedDt: 1 / 120 });
+      try {
+        const body = world.addRigidBody({ position: [1, 0, 0] });
+        const sibling = world.addRigidBody({ position: [9, 0, 0], linearVelocity: [1, 0, 0] });
+        world.step();
+        body.setTransform([5, 0, 0]);
+        const deadline = performance.now() + 5000;
+        while (world.getStats().rigidReadbackStepCount < 1 && performance.now() < deadline) {
+          await new Promise<void>(resolve => setTimeout(resolve, 5));
+        }
+        return { bodyX: body.getPosition()[0], siblingX: sibling.getPosition()[0],
+          sampleStep: world.getStats().rigidReadbackStepCount };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(result.sampleStep).toBe(1);
+    expect(result.bodyX).toBe(5);
+    expect(result.siblingX).toBeCloseTo(9 + 1 / 120, 5);
+  });
+
   test('matches CPU reference on WebGPU (step-1 < 1e-5, 10-step chain < 5e-4, 10-step plane drop < 1e-4)', async ({
     page,
   }) => {
