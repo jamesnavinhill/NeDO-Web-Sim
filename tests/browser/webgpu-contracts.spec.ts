@@ -182,6 +182,27 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(result).toEqual({ badAdd: true, afterBadAdd: 0, badRefit: true, nanRefit: true, finalCount: 1 });
   });
 
+  test('120 Hz WebGPU stepping stays aligned to nominal 144 Hz frames', async ({ page }) => {
+    const cumulative = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu', fixedDt: 1 / 120, gravity: [0, 0, 0], solverIterations: 1 });
+      try {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        const counts = [];
+        for (let frame = 1; frame <= 6; frame++) {
+          world.advance(1 / 144);
+          counts.push(world.stepCount);
+        }
+        await world.device!.queue.onSubmittedWorkDone();
+        return counts;
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(cumulative).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {

@@ -912,16 +912,21 @@ export class NedoWorld implements World {
     if (!(frameDt > 0) || !Number.isFinite(frameDt)) return 0;
     const clampedDt = Math.min(frameDt, 0.1);
     this._accumulator += clampedDt;
-    let substeps = Math.floor(this._accumulator / this.fixedDt);
+    const available = this._accumulator / this.fixedDt;
+    const nearest = Math.round(available);
+    // Nominally exact frame boundaries can land just below one integer
+    // because both the accumulated seconds and fixedDt are floating point.
+    const roundoff = 4 * Number.EPSILON * Math.max(1, available);
+    let substeps = Math.abs(available - nearest) <= roundoff ? nearest : Math.floor(available);
     if (substeps > this.maxSubsteps) {
       substeps = this.maxSubsteps;
       if (this.overloadPolicy === 'drop') {
         this._accumulator = 0;
       } else {
-        this._accumulator -= substeps * this.fixedDt;
+        this._accumulator = Math.max(0, this._accumulator - substeps * this.fixedDt);
       }
     } else {
-      this._accumulator -= substeps * this.fixedDt;
+      this._accumulator = Math.max(0, this._accumulator - substeps * this.fixedDt);
     }
     if (substeps === 0) this._lastSubstepCount = 0;
     return substeps;
