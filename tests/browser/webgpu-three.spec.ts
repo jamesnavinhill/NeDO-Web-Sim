@@ -191,6 +191,32 @@ test.describe('nedo-web-sim Three.js, WebGL & dynamic lifecycle integration', ()
     expect(result.time).toBeCloseTo(1 / 60, 12);
   });
 
+  test('advanceAndSync does not accumulate pre-spawn time in an empty WebGPU world', async ({ page }) => {
+    const steps = await page.evaluate(async () => {
+      const { Nedo, NedoThree, THREE_GPU } = window.__nedoHarness;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas: document.querySelector<HTMLCanvasElement>('#canvas-webgpu')! });
+      await renderer.init();
+      const device = NedoThree.getWebGPUDevice(renderer)!;
+      const fixedDt = 1 / 120;
+      const world = await Nedo.createWorld({ device, fixedDt, maxSubsteps: 2, overloadPolicy: 'slowdown' });
+      const group = NedoThree.createThreeSyncGroup({ world, renderer });
+      try {
+        const idle = group.advanceAndSync(0.1);
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        const firstHalf = group.advanceAndSync(fixedDt / 2);
+        const secondHalf = group.advanceAndSync(fixedDt / 2);
+        await device.queue.onSubmittedWorkDone();
+        return [idle, firstHalf, secondHalf, world.stepCount];
+      } finally {
+        group.dispose();
+        world.dispose();
+        renderer.dispose();
+      }
+    });
+    expect(steps).toEqual([0, 0, 1, 1]);
+  });
+
   test('verifies Three.js WebGPURenderer (webgpu-direct), Three.js WebGLRenderer (webgl-async-ring), and lifecycle', async ({
     page,
   }) => {

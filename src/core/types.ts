@@ -1173,7 +1173,7 @@ export interface World {
   /** Removes a collider created by this World. Foreign or already removed handles are ignored. */
   removeCollider(collider: Collider): void;
 
-  /** Advances physics via fixed-step accumulator; encodes & submits 1 GPU command buffer. Returns substeps run. */
+  /** Advances physics via the fixed-step accumulator and returns substeps run. Empty worlds do not accumulate frame time. */
   advance(frameDt: number): number;
   /** Runs exactly `count` fixed substeps on the GPU queue (or CPU reference). Count must be a safe integer. */
   step(count?: number): void;

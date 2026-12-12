@@ -129,7 +129,7 @@ export interface ThreeSyncGroup {
   /**
    * Advance the world by `frameDt` (fixed-step accumulator) AND synchronize all bindings
    * inside ONE single `GPUCommandEncoder` + ONE `queue.submit()`.
-   * Returns the number of simulation substeps executed.
+   * Returns the number of simulation substeps executed. An empty world does not accumulate frame time.
    */
   advanceAndSync(frameDt: number): number;
   /**
