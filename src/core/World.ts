@@ -2181,14 +2181,15 @@ export class NedoWorld implements World {
 
       applyForce(force: Vec3Tuple, vertexIndex?: number) {
         if (rec.disposed || world._isDisposed) return;
+        if (vertexIndex !== undefined &&
+            (!Number.isInteger(vertexIndex) || vertexIndex < 0 || vertexIndex >= rec.vertexCount)) {
+          throw new ConfigValidationError(`applyForce vertexIndex ${vertexIndex} must be an integer in [0, ${rec.vertexCount}).`);
+        }
         if (force[0] !== 0 || force[1] !== 0 || force[2] !== 0) {
           rec.hasActiveExtForce = true;
           world.wakeGroup(rec.solverGroup);
         }
         if (vertexIndex !== undefined) {
-          if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
-            throw new ConfigValidationError(`applyForce vertexIndex ${vertexIndex} out of bounds.`);
-          }
           rec.extForces[vertexIndex * 3] += force[0];
           rec.extForces[vertexIndex * 3 + 1] += force[1];
           rec.extForces[vertexIndex * 3 + 2] += force[2];
@@ -2239,12 +2240,16 @@ export class NedoWorld implements World {
             `setVertexForces expected forces length >= ${count * 3}, got ${forces.length}.`,
           );
         }
+        // A rejected batch must not leave a partial force update to be flushed later.
+        for (let k = 0; k < count; k++) {
+          const v = indices[k];
+          if (!Number.isInteger(v) || v < 0 || v >= rec.vertexCount) {
+            throw new ConfigValidationError(`setVertexForces indices[${k}] (${v}) must be an integer in [0, ${rec.vertexCount}).`);
+          }
+        }
         let wroteNonZero = false;
         for (let k = 0; k < count; k++) {
           const v = indices[k];
-          if (v < 0 || v >= rec.vertexCount) {
-            throw new ConfigValidationError(`setVertexForces vertexIndex ${v} out of bounds.`);
-          }
           const fx = forces[k * 3], fy = forces[k * 3 + 1], fz = forces[k * 3 + 2];
           rec.extForces[v * 3] = fx;
           rec.extForces[v * 3 + 1] = fy;
@@ -2271,8 +2276,9 @@ export class NedoWorld implements World {
 
       applyImpulse(impulse: Vec3Tuple, vertexIndex?: number) {
         if (rec.disposed || world._isDisposed) return;
-        if (vertexIndex !== undefined && (vertexIndex < 0 || vertexIndex >= rec.vertexCount)) {
-          throw new ConfigValidationError(`applyImpulse vertexIndex ${vertexIndex} out of bounds.`);
+        if (vertexIndex !== undefined &&
+            (!Number.isInteger(vertexIndex) || vertexIndex < 0 || vertexIndex >= rec.vertexCount)) {
+          throw new ConfigValidationError(`applyImpulse vertexIndex ${vertexIndex} must be an integer in [0, ${rec.vertexCount}).`);
         }
         if (impulse[0] === 0 && impulse[1] === 0 && impulse[2] === 0) return;
         world.wakeGroup(rec.solverGroup);

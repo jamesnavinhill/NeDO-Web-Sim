@@ -335,6 +335,28 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     }
   });
 
+  it('rejects a malformed force batch atomically instead of applying its valid prefix later', async () => {
+    const run = async (sendBadBatch: boolean) => {
+      const world = await createWorld({ backend: 'cpu-ref', gravity: [0, 0, 0], solverIterations: 2 });
+      try {
+        const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        world.step();
+        if (sendBadBatch) {
+          expect(() => cloth.setVertexForces([0, cloth.vertexCount], new Float32Array([10, 0, 0, 0, 0, 0])))
+            .toThrow(ConfigValidationError);
+        }
+        // Even a later unrelated valid update must not flush the rejected prefix.
+        cloth.setVertexForces([1], new Float32Array([0, 0, 0]));
+        world.step();
+        return await cloth.readVelocities();
+      } finally {
+        world.dispose();
+      }
+    };
+    expect(await run(true)).toEqual(await run(false));
+  });
+
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0
