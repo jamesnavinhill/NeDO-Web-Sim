@@ -6,6 +6,8 @@
  *    inside a coarser tetrahedral cage using exact barycentric coordinates.
  */
 
+import { triangleClosestPoint } from '../cpu/datRef.ts';
+
 export interface WeldedMeshResult {
   readonly simPositions: Float32Array;
   readonly simTriangles: Uint32Array;
@@ -100,9 +102,22 @@ export function weldSurfaceMesh(
   };
 }
 
+function pointFaceDistanceSq(
+  positions: Float32Array, a: number, b: number, c: number,
+  px: number, py: number, pz: number,
+): number {
+  return triangleClosestPoint(
+    positions[a], positions[a + 1], positions[a + 2],
+    positions[b], positions[b + 1], positions[b + 2],
+    positions[c], positions[c + 1], positions[c + 2],
+    px, py, pz,
+  ).d2;
+}
+
 /**
  * Compute barycentric embedding of `surfacePositions` inside a tetrahedral mesh `(tetPositions, tetrahedra)`.
- * Every visual vertex is matched to the enclosing tetrahedron (or nearest tetrahedron if slightly outside).
+ * Match each visual vertex to an enclosing tetrahedron, or to the closest tetrahedron
+ * by surface distance when outside. Exterior weights extrapolate the original position.
  */
 export function computeBarycentricEmbedding(
   surfacePositions: Float32Array,
@@ -174,7 +189,7 @@ export function computeBarycentricEmbedding(
     const pz = surfacePositions[v * 3 + 2];
 
     let bestTet = 0;
-    let bestScore = Infinity;
+    let foundContainingTet = false;
     let bestW0 = 1, bestW1 = 0, bestW2 = 0, bestW3 = 0;
 
     // Fast pass: check AABB-overlapping tets first
@@ -199,26 +214,31 @@ export function computeBarycentricEmbedding(
       const minW = Math.min(w0, w1, w2, w3);
       if (minW >= -1e-6) {
         bestTet = t;
-        bestScore = 0;
+        foundContainingTet = true;
         bestW0 = w0; bestW1 = w1; bestW2 = w2; bestW3 = w3;
         break;
       }
-      const penalty = -minW;
-      if (penalty < bestScore) {
-        bestScore = penalty;
-        bestTet = t;
-        bestW0 = w0; bestW1 = w1; bestW2 = w2; bestW3 = w3;
-      }
     }
 
-    // Fallback for vertices completely outside all tet AABBs: pick closest tet by AABB distance
-    if (bestScore === Infinity) {
+    if (!foundContainingTet) {
+      // For an exterior point, the closest point of a tet lies on one of its
+      // four faces. AABB distance is a lower bound, not a selection metric.
       let bestDistSq = Infinity;
       for (let t = 0; t < numTets; t++) {
         const gx = Math.max(0, tetMin[t * 3] - px, px - tetMax[t * 3]);
         const gy = Math.max(0, tetMin[t * 3 + 1] - py, py - tetMax[t * 3 + 1]);
         const gz = Math.max(0, tetMin[t * 3 + 2] - pz, pz - tetMax[t * 3 + 2]);
-        const d2 = gx * gx + gy * gy + gz * gz;
+        if (gx * gx + gy * gy + gz * gz >= bestDistSq) continue;
+        const a = tetrahedra[t * 4] * 3;
+        const b = tetrahedra[t * 4 + 1] * 3;
+        const c = tetrahedra[t * 4 + 2] * 3;
+        const d = tetrahedra[t * 4 + 3] * 3;
+        const d2 = Math.min(
+          pointFaceDistanceSq(tetPositions, a, b, c, px, py, pz),
+          pointFaceDistanceSq(tetPositions, a, b, d, px, py, pz),
+          pointFaceDistanceSq(tetPositions, a, c, d, px, py, pz),
+          pointFaceDistanceSq(tetPositions, b, c, d, px, py, pz),
+        );
         if (d2 < bestDistSq) {
           bestDistSq = d2;
           bestTet = t;
@@ -232,8 +252,6 @@ export function computeBarycentricEmbedding(
       bestW2 = tetInv[b + 3] * dx + tetInv[b + 4] * dy + tetInv[b + 5] * dz;
       bestW3 = tetInv[b + 6] * dx + tetInv[b + 7] * dy + tetInv[b + 8] * dz;
       bestW0 = 1.0 - bestW1 - bestW2 - bestW3;
-      exteriorCount++;
-    } else if (bestScore > 0) {
       exteriorCount++;
     }
 

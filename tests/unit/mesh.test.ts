@@ -137,6 +137,24 @@ describe('Mesh primitives, validation, topology, filters, welding, and embedding
     expect(Array.from(welded.simTriangles)).toEqual([0, 1, 2]);
   });
 
+  it('binds an exterior vertex to the nearest tet, not the nearest tet bounding box', () => {
+    const positions = new Float32Array([
+      0, 0, 0,  1, 0, 0,  0, 1, 0,  0, 0, 1,
+      0.7, 0.6, 0.6,  0.8, 0.6, 0.6,  0.7, 0.7, 0.6,  0.7, 0.6, 0.7,
+    ]);
+    const tets = new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(validateTetMesh(positions, tets).valid).toBe(true);
+    // The point is inside tet 0's bounding box but 0.8/sqrt(3) from its surface.
+    // Tet 1 is outside that AABB candidate pass but is only 0.1 m away.
+    const visual = new Float32Array([0.6, 0.6, 0.6]);
+    const embedded = computeBarycentricEmbedding(visual, positions, tets);
+    expect(embedded.exteriorCount).toBe(1);
+    expect(embedded.tetIds[0]).toBe(1);
+    // Use the original point for barycentrics so binding does not snap it onto a face.
+    expect(embedded.weights[0]).toBeCloseTo(2, 5);
+    expect(embedded.weights[1]).toBeCloseTo(-1, 5);
+  });
+
   it('evaluates tet and cloth surface sockets accurately under rigid rotation and deformation', () => {
     const box = createTetBox({ size: [0.4, 0.4, 0.4], cells: [2, 2, 2], center: [0, 0, 0] });
     const socket = createTetSurfaceSocket([0.1, 0.2, 0.05], [0, 1, 0], box.positions, box.tetrahedra);
