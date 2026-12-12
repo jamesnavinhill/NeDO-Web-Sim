@@ -148,6 +148,49 @@ test.describe('nedo-web-sim Three.js, WebGL & dynamic lifecycle integration', ()
     for (let i = 0; i < result.cpu.length; i++) expect(result.cpu[i]).toBeCloseTo(result.webgl[i], 6);
   });
 
+  test('rejects fractional counts consistently in WebGPU step, encode and Three sync', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo, NedoThree, THREE_GPU } = window.__nedoHarness;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas: document.querySelector<HTMLCanvasElement>('#canvas-webgpu')! });
+      await renderer.init();
+      const device = NedoThree.getWebGPUDevice(renderer)!;
+      const world = await Nedo.createWorld({ device, fixedDt: 1 / 120 });
+      const group = NedoThree.createThreeSyncGroup({ world, renderer });
+      try {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        const before = [world.stepCount, world.simTime];
+        const attempts = [
+          () => world.step(1.5),
+          () => world.encodeStep(device.createCommandEncoder(), 1.5),
+          () => group.stepAndSync(1.5),
+        ];
+        const rejected = attempts.map(call => {
+          try { call(); return false; }
+          catch (error) {
+            if (!(error instanceof Nedo.ConfigValidationError)) throw error;
+            return true;
+          }
+        });
+        const afterInvalid = [world.stepCount, world.simTime];
+        group.stepAndSync(0);
+        const afterZero = world.stepCount;
+        group.stepAndSync(2);
+        await device.queue.onSubmittedWorkDone();
+        return { rejected, before, afterInvalid, afterZero, count: world.stepCount, time: world.simTime };
+      } finally {
+        group.dispose();
+        world.dispose();
+        renderer.dispose();
+      }
+    });
+    expect(result.rejected).toEqual([true, true, true]);
+    expect(result.afterInvalid).toEqual(result.before);
+    expect(result.afterZero).toBe(0);
+    expect(result.count).toBe(2);
+    expect(result.time).toBeCloseTo(1 / 60, 12);
+  });
+
   test('verifies Three.js WebGPURenderer (webgpu-direct), Three.js WebGLRenderer (webgl-async-ring), and lifecycle', async ({
     page,
   }) => {

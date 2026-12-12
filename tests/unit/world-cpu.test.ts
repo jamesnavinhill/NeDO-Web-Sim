@@ -259,6 +259,37 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     }
   });
 
+  it('rejects fractional and nonfinite step counts before advancing the CPU clock', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', fixedDt: 1 / 120 });
+    try {
+      const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+      const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+      const before = await cloth.readPositions();
+      for (const count of [1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+        expect(() => world.step(count)).toThrow(ConfigValidationError);
+      }
+      world.step(0);
+      expect(world.stepCount).toBe(0);
+      expect(world.simTime).toBe(0);
+      expect(await cloth.readPositions()).toEqual(before);
+      world.step(2);
+      expect(world.stepCount).toBe(2);
+      expect(world.simTime).toBeCloseTo(1 / 60, 12);
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it('rejects a maxSubsteps value that cannot be a substep count', async () => {
+    for (const maxSubsteps of [2.5, NaN, Infinity]) {
+      const rejected = await createWorld({ backend: 'cpu-ref', maxSubsteps }).then(
+        world => { world.dispose(); return false; },
+        error => error instanceof ConfigValidationError,
+      );
+      expect(rejected).toBe(true);
+    }
+  });
+
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0

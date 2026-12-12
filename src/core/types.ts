@@ -366,7 +366,7 @@ export interface WorldOptions {
   gravity?: Vec3Tuple;
   /** Fixed implicit Euler substep in seconds. Default: 1 / 300. */
   fixedDt?: number;
-  /** Maximum physics substeps executed per advance(frameDt) call. Default: 6. */
+  /** Maximum physics substeps executed per advance(frameDt) call (positive safe integer). Default: 6. */
   maxSubsteps?: number;
   /** Overload behavior when frameDt > maxSubsteps * fixedDt. Default: 'drop'. */
   overloadPolicy?: 'drop' | 'slowdown';
@@ -1175,10 +1175,10 @@ export interface World {
 
   /** Advances physics via fixed-step accumulator; encodes & submits 1 GPU command buffer. Returns substeps run. */
   advance(frameDt: number): number;
-  /** Runs exactly `count` fixed substeps synchronously onto the GPU queue (or CPU reference). */
+  /** Runs exactly `count` fixed substeps on the GPU queue (or CPU reference). Count must be a safe integer. */
   step(count?: number): void;
   /**
-   * Bare WebGPU hook: encodes `count` substeps into caller's GPUCommandEncoder without submitting.
+   * Bare WebGPU hook: encodes an integer `count` of substeps into caller's GPUCommandEncoder without submitting.
    * Per-step uniforms, collider poses, constraints, forces, and vertex patches are snapshotted in
    * command order so multiple `encodeStep()` calls on the same encoder preserve distinct settings.
    * Pass `{ exportRender: false }` on intermediate calls when batching multiple kinematic substeps
