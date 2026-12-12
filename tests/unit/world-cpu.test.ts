@@ -163,6 +163,50 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     }
   });
 
+  it('syncs interleaved Three.js cloth positions and normals without corrupting UVs', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', gravity: [0, 0, 0] });
+    try {
+      const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+      const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+      const data = new THREE.InterleavedBuffer(new Float32Array(grid.vertexCount * 8), 8);
+      const positions = new THREE.InterleavedBufferAttribute(data, 3, 0);
+      const normals = new THREE.InterleavedBufferAttribute(data, 3, 3);
+      const uv = new THREE.InterleavedBufferAttribute(data, 2, 6);
+      for (let i = 0; i < grid.vertexCount; i++) {
+        positions.setXYZ(i, grid.positions[i * 3], grid.positions[i * 3 + 1], grid.positions[i * 3 + 2]);
+        normals.setXYZ(i, 0, 1, 0);
+        uv.setXY(i, grid.uvs[i * 2], grid.uvs[i * 2 + 1]);
+      }
+      const original = data.array.slice();
+      const geometry = new THREE.BufferGeometry();
+      geometry.setIndex(new THREE.BufferAttribute(grid.triangles, 1));
+      geometry.setAttribute('position', positions);
+      geometry.setAttribute('normal', normals);
+      geometry.setAttribute('uv', uv);
+      const binding = createThreeBinding({
+        renderer: { domElement: {} as HTMLCanvasElement }, world, body: cloth, mesh: new THREE.Mesh(geometry),
+      });
+      try {
+        const moved = grid.positions.map((value, i) => value + (i % 3 === 0 ? 2 : 0));
+        cloth.reset(moved);
+        binding.update();
+        expect(geometry.getAttribute('uv')).toBe(uv);
+        expect(data.array).toEqual(original);
+        const p = geometry.getAttribute('position');
+        const n = geometry.getAttribute('normal');
+        for (let i = 0; i < grid.vertexCount; i++) {
+          expect([p.getX(i), p.getY(i), p.getZ(i)]).toEqual(Array.from(moved.subarray(i * 3, i * 3 + 3)));
+          expect([n.getX(i), n.getY(i), n.getZ(i)]).toEqual([0, 1, 0]);
+        }
+      } finally {
+        binding.dispose();
+        geometry.dispose();
+      }
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0

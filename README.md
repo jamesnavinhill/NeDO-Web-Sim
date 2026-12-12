@@ -450,7 +450,7 @@ All API quantities use **SI units** in a **right-handed Cartesian** frame: meter
 
 ## Mesh Preparation & Validation
 
-Imported GLTF/OBJ meshes often contain split UV seam vertices or high-resolution visual surfaces driven by coarser tetrahedral cages. `nedo-web-sim` provides built-in utilities:
+Imported GLTF/OBJ meshes often contain split UV seam vertices or high-resolution visual surfaces driven by coarser tetrahedral cages. For interleaved Three.js attributes, `createThreeBinding()` packs positions and synced normals into separate attributes on the same geometry, preserving UVs and other attributes. `nedo-web-sim` provides built-in utilities:
 
 - **`validateClothMesh(positions, triangles)` / `validateTetMesh(positions, tetrahedra)`**: checks finiteness, bounds, degenerate triangles, and inverted, zero-volume, or duplicate tetrahedra. Reports identify offending indices; body creation rejects invalid meshes with `MeshValidationError`.
 - **`weldSurfaceMesh(positions, triangles, epsilon?)`**: welds UV/normal-seam vertices within Euclidean distance `epsilon` (meters) of a retained vertex and returns `{ simPositions, simTriangles, renderToSim, removedDuplicates }`. Pass `renderToSim` to `createThreeBinding({ ..., renderToSim })` to keep original UV seams intact on GPU!

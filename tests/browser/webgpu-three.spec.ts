@@ -6,6 +6,101 @@ test.describe('nedo-web-sim Three.js, WebGL & dynamic lifecycle integration', ()
     await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
   });
 
+  test('syncs interleaved meshes through GPU-direct and WebGL readback without touching UVs', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { THREE, THREE_GPU, Nedo, NedoThree } = window.__nedoHarness;
+      const gpu = new THREE_GPU.WebGPURenderer({ canvas: document.querySelector<HTMLCanvasElement>('#canvas-webgpu')! });
+      await gpu.init();
+      const gl = new THREE.WebGLRenderer({ canvas: document.querySelector<HTMLCanvasElement>('#canvas-webgl')! });
+      const world = await Nedo.createWorld({ device: NedoThree.getWebGPUDevice(gpu)!, gravity: [0, 0, 0] });
+      const device = world.device!;
+      const gpuErrors: string[] = [];
+      device.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+      try {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        const moved = grid.positions.map((v, i) => v + (i % 3 === 0 ? 2 : 0));
+        const samples: Array<{ mode: string; positions: number[]; normals: number[]; uvIntact: boolean }> = [];
+        for (const renderer of [gpu, gl]) {
+          const data = new THREE.InterleavedBuffer(new Float32Array(grid.vertexCount * 8), 8);
+          const p = new THREE.InterleavedBufferAttribute(data, 3, 0);
+          const n = new THREE.InterleavedBufferAttribute(data, 3, 3);
+          const uv = new THREE.InterleavedBufferAttribute(data, 2, 6);
+          for (let i = 0; i < grid.vertexCount; i++) {
+            p.setXYZ(i, grid.positions[i * 3], grid.positions[i * 3 + 1], grid.positions[i * 3 + 2]);
+            n.setXYZ(i, 0, 1, 0);
+            uv.setXY(i, grid.uvs[i * 2], grid.uvs[i * 2 + 1]);
+          }
+          const original = data.array.slice();
+          const geometry = new THREE.BufferGeometry();
+          geometry.setIndex(new THREE.BufferAttribute(grid.triangles, 1));
+          geometry.setAttribute('position', p);
+          geometry.setAttribute('normal', n);
+          geometry.setAttribute('uv', uv);
+          const material = new THREE.MeshBasicMaterial();
+          const binding = NedoThree.createThreeBinding({ renderer, world, body: cloth, mesh: new THREE.Mesh(geometry, material) });
+          try {
+            cloth.reset(moved);
+            binding.update();
+            let positions: number[], normals: number[];
+            if (renderer === gpu) {
+              const buffers = binding.getGpuBuffers();
+              if (!buffers?.normal) throw new Error('Expected packed GPU position/normal buffers');
+              const bytes = moved.byteLength;
+              const staging = device.createBuffer({ size: 2 * bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+              try {
+                const encoder = device.createCommandEncoder();
+                encoder.copyBufferToBuffer(buffers.position, 0, staging, 0, bytes);
+                encoder.copyBufferToBuffer(buffers.normal, 0, staging, bytes, bytes);
+                device.queue.submit([encoder.finish()]);
+                await staging.mapAsync(GPUMapMode.READ);
+                const values = new Float32Array(staging.getMappedRange());
+                positions = Array.from(values.subarray(0, moved.length));
+                normals = Array.from(values.subarray(moved.length));
+              } finally {
+                staging.destroy();
+              }
+            } else {
+              const dst = geometry.getAttribute('position');
+              const deadline = performance.now() + 5000;
+              while (dst.getX(0) !== moved[0] && performance.now() < deadline) {
+                await new Promise<void>(resolve => setTimeout(resolve, 5));
+                binding.update();
+              }
+              positions = [];
+              normals = [];
+              const norm = geometry.getAttribute('normal');
+              for (let i = 0; i < grid.vertexCount; i++) {
+                positions.push(dst.getX(i), dst.getY(i), dst.getZ(i));
+                normals.push(norm.getX(i), norm.getY(i), norm.getZ(i));
+              }
+            }
+            samples.push({
+              mode: binding.mode, positions, normals,
+              uvIntact: geometry.getAttribute('uv') === uv && data.array.every((v, i) => v === original[i]),
+            });
+          } finally {
+            binding.dispose();
+            geometry.dispose();
+            material.dispose();
+          }
+        }
+        return { samples, expected: Array.from(moved), gpuErrors };
+      } finally {
+        world.dispose();
+        gpu.dispose();
+        gl.dispose();
+      }
+    });
+    expect(result.gpuErrors).toEqual([]);
+    expect(result.samples.map(s => s.mode)).toEqual(['webgpu-direct', 'webgl-async-ring']);
+    for (const s of result.samples) {
+      expect(s.uvIntact).toBe(true);
+      expect(s.positions).toEqual(result.expected);
+      for (let i = 0; i < s.normals.length; i++) expect(s.normals[i]).toBeCloseTo(i % 3 === 1 ? 1 : 0, 6);
+    }
+  });
+
   test('verifies Three.js WebGPURenderer (webgpu-direct), Three.js WebGLRenderer (webgl-async-ring), and lifecycle', async ({
     page,
   }) => {

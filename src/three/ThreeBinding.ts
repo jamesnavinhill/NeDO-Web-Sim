@@ -7,7 +7,7 @@
  * MeshStandardNodeMaterial, custom TSL NodeMaterial) and automatic shadow maps!
  */
 
-import { BufferAttribute, BufferGeometry, Sphere, type Mesh, type Object3D } from 'three';
+import { BufferAttribute, BufferGeometry, Sphere, type InterleavedBufferAttribute, type Mesh, type Object3D } from 'three';
 import type {
   ClothBody,
   DeformableBody,
@@ -39,7 +39,10 @@ export interface ThreeBindingOptions {
   world: World;
   /** ClothBody or SoftBody to bind. */
   body: ClothBody | SoftBody;
-  /** Target Three.js Mesh whose BufferGeometry will be updated in place. */
+  /**
+   * Target Three.js Mesh whose BufferGeometry will be updated in place.
+   * Interleaved position and synced normal attributes are replaced by packed float32 attributes.
+   */
   mesh: Mesh;
   /** Optional UV-seam remap table (from `weldSurfaceMesh().renderToSim`). */
   renderToSim?: Uint32Array;
@@ -194,6 +197,28 @@ export function createGeometryFromTetMesh(
   return geom;
 }
 
+/**
+ * Sync writes a packed xyz stream (via CPU or GPU), so split only attributes
+ * that it owns out of shared interleaved storage before writing to them.
+ */
+function packInterleavedAttribute(
+  geometry: BufferGeometry,
+  name: 'position' | 'normal',
+  attribute: BufferAttribute | InterleavedBufferAttribute,
+): BufferAttribute {
+  if (!('isInterleavedBufferAttribute' in attribute)) return attribute;
+  const xyz = new Float32Array(attribute.count * 3);
+  for (let i = 0; i < attribute.count; i++) {
+    xyz[i * 3] = attribute.getX(i);
+    xyz[i * 3 + 1] = attribute.getY(i);
+    xyz[i * 3 + 2] = attribute.getZ(i);
+  }
+  const packed = new BufferAttribute(xyz, 3).setUsage(attribute.data.usage);
+  packed.name = attribute.name;
+  geometry.setAttribute(name, packed);
+  return packed;
+}
+
 export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
   const { renderer, world, body, mesh, renderToSim, embedding } = options;
   const syncNormals = options.syncNormals ?? true;
@@ -203,12 +228,16 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
   }
 
   const geometry = mesh.geometry as BufferGeometry;
-  const posAttr = geometry.getAttribute('position') as BufferAttribute;
-  if (!posAttr || posAttr.itemSize !== 3) {
+  const sourcePos = geometry.getAttribute('position');
+  if (!sourcePos || sourcePos.itemSize !== 3) {
     throw new Error('createThreeBinding: target mesh geometry must have a float32x3 "position" BufferAttribute.');
   }
+  const posAttr = packInterleavedAttribute(geometry, 'position', sourcePos);
 
-  let normAttr = geometry.getAttribute('normal') as BufferAttribute | undefined;
+  const sourceNorm = geometry.getAttribute('normal');
+  let normAttr = syncNormals && sourceNorm?.itemSize === 3
+    ? packInterleavedAttribute(geometry, 'normal', sourceNorm)
+    : undefined;
   let hasInitialRestNormals = false;
   if (normAttr && normAttr.itemSize === 3) {
     const arr = normAttr.array as Float32Array;
