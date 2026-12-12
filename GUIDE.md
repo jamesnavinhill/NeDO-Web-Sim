@@ -140,7 +140,7 @@ preloadPipelines: ['cloth', 'selfContact', 'skinning', 'analyticSurface'],
 
 Three.js built-in geometries (`SphereGeometry`, `CylinderGeometry`, `PlaneGeometry` with split seams) and exported GLTF garments duplicate vertices along UV/material seams. Passing unwelded meshes directly to `world.addCloth()` causes the cloth to rip open along UV seams!
 
-Always weld cloth meshes before `addCloth()`:
+Weld split cloth meshes before `addCloth()`. Set the tolerance in meters: it is the maximum Euclidean distance to a retained vertex, so keep it below the spacing of distinct simulation vertices:
 
 ```ts
 import { weldSurfaceMesh, validateClothMesh } from 'nedo-web-sim';
