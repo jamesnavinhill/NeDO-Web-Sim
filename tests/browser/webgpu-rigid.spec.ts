@@ -36,6 +36,31 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
     expect(result.removedReadRejected).toBe(true);
   });
 
+  test('a small rigid shape uses its real mass and local center and responds to a scaled force', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const fixedDt = 1 / 240;
+      const world = await Nedo.createWorld({ backend: 'webgpu', rigid: true, gravity: [0, 0, 0], fixedDt });
+      try {
+        const radius = 40e-6;
+        const density = 1200;
+        const expectedMass = 4 * Math.PI / 3 * radius ** 3 * density;
+        const body = world.addRigidBody({
+          shapes: [{ type: 'sphere', radius, localPosition: [radius, 0, 0] }], density,
+        });
+        body.applyForce([expectedMass / fixedDt, 0, 0]);
+        world.step();
+        const state = await body.readState();
+        return { massRatio: body.mass / expectedMass, comRatio: body.com[0] / radius, vx: state.linearVelocity[0] };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(result.massRatio).toBeCloseTo(1, 10);
+    expect(result.comRatio).toBeCloseTo(1, 10);
+    expect(result.vx).toBeCloseTo(1, 4);
+  });
+
   test('matches CPU reference on WebGPU (step-1 < 1e-5, 10-step chain < 5e-4, 10-step plane drop < 1e-4)', async ({
     page,
   }) => {

@@ -4,6 +4,7 @@
  * articulation object/group assignment.
  */
 
+import { ConfigValidationError } from './types.ts';
 import type { QuatTuple, RigidShapeDescriptor, Vec3Tuple } from './types.ts';
 import { mat3Invert, mat3Mul, mat3Transpose, quatToMat3, type Mat3, type Quat } from './cpu/rigidRef.ts';
 
@@ -50,7 +51,6 @@ function shapeVolumeAndLocalInertia(sh: RigidShapeDescriptor): { vol: number; di
   const volCyl = Math.PI * r * r * h;
   const volSph = (4.0 / 3.0) * Math.PI * r * r * r;
   const vol = volCyl + volSph;
-  if (!(vol > 1e-18)) return { vol: 1e-9, diagOverMass: [1e-4, 1e-4, 1e-4] };
   const fCyl = volCyl / vol;
   const fSph = volSph / vol;
   // About Y (symmetry axis): cyl 0.5*r^2, sph 0.4*r^2
@@ -87,8 +87,11 @@ export function computeRigidMassProperties(opts: {
   }
 
   let totalVol = 0;
-  const shapeInfo = opts.shapes.map((sh) => {
+  const shapeInfo = opts.shapes.map((sh, i) => {
     const v = shapeVolumeAndLocalInertia(sh);
+    if (!(v.vol > 0) || !Number.isFinite(v.vol)) {
+      throw new ConfigValidationError(`Rigid shape[${i}] volume must be positive and finite.`);
+    }
     totalVol += v.vol;
     return {
       sh,
@@ -99,17 +102,21 @@ export function computeRigidMassProperties(opts: {
     };
   });
 
-  const mass =
-    opts.mass !== undefined
-      ? opts.mass
-      : totalVol > 1e-12
-        ? totalVol * opts.density
-        : 1.0;
+  // Shapeless bodies have defaults; small but genuine shapes do not.
+  const hasShapes = shapeInfo.length !== 0;
+  if (!Number.isFinite(totalVol)) {
+    throw new ConfigValidationError('Rigid compound shape volume must be finite.');
+  }
+  const mass = opts.mass ?? (hasShapes ? totalVol * opts.density : 1);
+  const invMass = 1 / mass;
+  if (hasShapes && (!(mass > 0) || !Number.isFinite(mass) || !Number.isFinite(invMass))) {
+    throw new ConfigValidationError('Rigid shape mass and inverse mass must be positive and finite.');
+  }
 
   let com: [number, number, number];
   if (opts.com) {
     com = [opts.com[0], opts.com[1], opts.com[2]];
-  } else if (totalVol > 1e-12) {
+  } else if (hasShapes) {
     let cx = 0;
     let cy = 0;
     let cz = 0;
@@ -135,7 +142,7 @@ export function computeRigidMassProperties(opts: {
         opts.inertia[6], opts.inertia[7], opts.inertia[8],
       ];
     }
-  } else if (totalVol > 1e-12) {
+  } else if (hasShapes) {
     inertia = [0, 0, 0, 0, 0, 0, 0, 0, 0];
     for (const s of shapeInfo) {
       const m = mass * (s.vol / totalVol);
@@ -166,7 +173,7 @@ export function computeRigidMassProperties(opts: {
 
   return {
     mass,
-    invMass: 1.0 / mass,
+    invMass,
     com,
     inertia,
     invInertia: mat3Invert(inertia),
