@@ -623,8 +623,8 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
 
       if (mode === 'cpu') {
         const dst = simScratchPos ?? (posAttr.array as Float32Array);
-        const p = nedoWorld._readBodyPositionsSync(body, dst);
-        applyCpuSnapshot(p, null);
+        const p = nedoWorld._readBodyPositionsSync(body, dst, simScratchNorm ?? undefined);
+        applyCpuSnapshot(p, simScratchNorm);
       }
     },
 
