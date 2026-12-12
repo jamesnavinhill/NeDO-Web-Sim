@@ -185,6 +185,31 @@ describe('Mesh primitives, validation, topology, filters, welding, and embedding
     expect(embedded.weights[1]).toBeCloseTo(-1, 5);
   });
 
+  it('keeps socket frames orthonormal when the tangent direction is undefined', () => {
+    const tet = createTetBox({ size: [1, 1, 1], cells: [1, 1, 1], center: [0, 0, 0] });
+    const onX = createTetSurfaceSocket([0.5, 0, 0], [1, 0, 0], tet.positions, tet.tetrahedra, [1, 0, 0]);
+    const a = sampleSurfaceSocket(onX, tet.positions);
+    expect(a.normal[0]).toBeCloseTo(1, 6);
+    expect(a.position[0]).toBeCloseTo(0.5, 6);
+
+    // A cloth triangle whose face briefly flattens into a line parallel to the default normal.
+    const cloth = createClothSurfaceSocket(0, 1, 2, 1, 0, 0);
+    const collapsed = sampleSurfaceSocket(cloth, new Float32Array([0, 0, 0, 0, 1, 0, 0, 2, 0]));
+    expect(collapsed.position).toEqual([0, 0, 0]);
+
+    const dot = (u: number[], v: number[]) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    for (const { normal: n, tangent: t, bitangent: b } of [a, collapsed]) {
+      expect(Math.hypot(...n)).toBeCloseTo(1, 6);
+      expect(Math.hypot(...t)).toBeCloseTo(1, 6);
+      expect(Math.hypot(...b)).toBeCloseTo(1, 6);
+      expect(dot(n, t)).toBeCloseTo(0, 6);
+      expect(dot(t, b)).toBeCloseTo(0, 6);
+      expect(dot(b, n)).toBeCloseTo(0, 6);
+      const cross = [n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0]];
+      expect(dot(cross, b)).toBeCloseTo(1, 6);
+    }
+  });
+
   it('evaluates tet and cloth surface sockets accurately under rigid rotation and deformation', () => {
     const box = createTetBox({ size: [0.4, 0.4, 0.4], cells: [2, 2, 2], center: [0, 0, 0] });
     const socket = createTetSurfaceSocket([0.1, 0.2, 0.05], [0, 1, 0], box.positions, box.tetrahedra);
