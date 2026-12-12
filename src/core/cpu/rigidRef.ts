@@ -212,13 +212,19 @@ export function mat3Transpose(m: Mat3): Mat3 {
   return [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
 }
 
-export function mat3Invert(m: Mat3): Mat3 {
+export function mat3Invert(matrix: Mat3): Mat3 {
+  // A determinant in physical units scales cubically with the tensor. Test
+  // singularity in a dimensionless matrix so small, valid inertias can spin.
+  const scale = Math.max(...matrix.map(Math.abs));
+  const zero: Mat3 = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  if (scale === 0) return zero;
+  const m = matrix.map((value) => value / scale);
   const c00 = m[4] * m[8] - m[5] * m[7];
   const c01 = -(m[3] * m[8] - m[5] * m[6]);
   const c02 = m[3] * m[7] - m[4] * m[6];
   const det = m[0] * c00 + m[1] * c01 + m[2] * c02;
-  if (Math.abs(det) < 1e-18) return [0, 0, 0, 0, 0, 0, 0, 0, 0];
-  const inv = 1.0 / det;
+  if (Math.abs(det) < 1e-18) return zero;
+  const inv = 1.0 / det / scale;
   return [
     c00 * inv,
     -(m[1] * m[8] - m[2] * m[7]) * inv,
