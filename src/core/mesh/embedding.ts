@@ -293,10 +293,36 @@ function normalize3(x: number, y: number, z: number, fallback: [number, number, 
   return l > 1e-12 ? [x / l, y / l, z / l] : [fallback[0], fallback[1], fallback[2]];
 }
 
+// Use a reference axis that cannot be parallel to the unit normal.
+function fallbackTangent(n: readonly [number, number, number]): [number, number, number] {
+  return Math.abs(n[0]) < 0.9
+    ? normalize3(0, n[2], -n[1], [1, 0, 0])
+    : normalize3(-n[2], 0, n[0], [1, 0, 0]);
+}
+
+function projectTangent(
+  x: number, y: number, z: number,
+  n: readonly [number, number, number],
+): [number, number, number] {
+  // (n × t) × n keeps the projected direction perpendicular even near parallel.
+  const cx = n[1] * z - n[2] * y;
+  const cy = n[2] * x - n[0] * z;
+  const cz = n[0] * y - n[1] * x;
+  const px = cy * n[2] - cz * n[1];
+  const py = cz * n[0] - cx * n[2];
+  const pz = cx * n[1] - cy * n[0];
+  const len = Math.hypot(px, py, pz);
+  // A parallel direction has no projection; account for cancellation at its own scale.
+  return len > Math.max(1e-12, 4 * Number.EPSILON * Math.hypot(x, y, z))
+    ? [px / len, py / len, pz / len]
+    : fallbackTangent(n);
+}
+
 /**
  * Create a surface attachment socket embedded in a tetrahedral cage at `restPoint`.
  * Use `sampleSurfaceSocket(socket, deformedPositions)` to track position + orthonormal frame
  * for rigid accessories (eyes, hats, cameras, particles) pinned to a deforming soft body.
+ * A rest tangent parallel to the normal is replaced by a deterministic perpendicular tangent.
  */
 export function createTetSurfaceSocket(
   restPoint: readonly [number, number, number],
@@ -330,15 +356,9 @@ export function createTetSurfaceSocket(
   ]);
 
   const n = normalize3(restNormal[0], restNormal[1], restNormal[2], [0, 1, 0]);
-  let tVec: [number, number, number];
-  if (restTangent) {
-    const d = restTangent[0] * n[0] + restTangent[1] * n[1] + restTangent[2] * n[2];
-    tVec = normalize3(restTangent[0] - d * n[0], restTangent[1] - d * n[1], restTangent[2] - d * n[2], [1, 0, 0]);
-  } else {
-    const ax = Math.abs(n[0]) < 0.9 ? 1 : 0;
-    const ay = Math.abs(n[0]) < 0.9 ? 0 : 1;
-    tVec = normalize3(n[1] * 0 - n[2] * ay, n[2] * ax - n[0] * 0, n[0] * ay - n[1] * ax, [1, 0, 0]);
-  }
+  const tVec = restTangent
+    ? projectTangent(restTangent[0], restTangent[1], restTangent[2], n)
+    : fallbackTangent(n);
 
   return {
     kind: 'tet',
@@ -374,6 +394,7 @@ export function createClothSurfaceSocket(
 
 /**
  * Evaluate a `SurfaceSocket` on any deformed vertex position array (`Float32Array`, length = 3 * vertexCount).
+ * If deformation removes the tangent direction, use a perpendicular fallback to maintain the frame.
  * Pass `out` to avoid allocations in per-frame loops.
  */
 export function sampleSurfaceSocket(
@@ -403,7 +424,7 @@ export function sampleSurfaceSocket(
     const abx = bx - ax, aby = by - ay, abz = bz - az;
     const acx = cx - ax, acy = cy - ay, acz = cz - az;
     const n = normalize3(aby * acz - abz * acy, abz * acx - abx * acz, abx * acy - aby * acx, [0, 1, 0]);
-    const t = normalize3(abx, aby, abz, [1, 0, 0]);
+    const t = projectTangent(abx, aby, abz, n);
     const b = normalize3(n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0], [0, 0, 1]);
     res.normal[0] = n[0]; res.normal[1] = n[1]; res.normal[2] = n[2];
     res.tangent[0] = t[0]; res.tangent[1] = t[1]; res.tangent[2] = t[2];
@@ -456,8 +477,7 @@ export function sampleSurfaceSocket(
   const rawTx = f0x * rt[0] + f1x * rt[1] + f2x * rt[2];
   const rawTy = f0y * rt[0] + f1y * rt[1] + f2y * rt[2];
   const rawTz = f0z * rt[0] + f1z * rt[1] + f2z * rt[2];
-  const tn = rawTx * n[0] + rawTy * n[1] + rawTz * n[2];
-  const t = normalize3(rawTx - tn * n[0], rawTy - tn * n[1], rawTz - tn * n[2], [rt[0], rt[1], rt[2]]);
+  const t = projectTangent(rawTx, rawTy, rawTz, n);
   const b = normalize3(n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0], [0, 0, 1]);
 
   res.normal[0] = n[0]; res.normal[1] = n[1]; res.normal[2] = n[2];
