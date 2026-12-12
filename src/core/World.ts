@@ -2984,6 +2984,8 @@ export class NedoWorld implements World {
 
     const world = this;
     const readCachedField = (fieldOffset: number, count: 3 | 4, fallback: number[], out?: Float32Array | number[]) => {
+      world.assertNotDisposed();
+      if (rec.disposed) throw new ConfigValidationError('RigidBody has been removed/disposed.');
       let src: ArrayLike<number> = fallback;
       let base = 0;
       if (!world.rigidTopologyDirty) {

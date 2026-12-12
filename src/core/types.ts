@@ -769,7 +769,7 @@ export interface AttachmentDescriptor {
   label?: string;
 }
 
-/** Runtime handle for a `NeDORigid` rigid body. */
+/** Runtime handle for a `NeDORigid` rigid body. Pose and velocity reads throw after removal or world disposal. */
 export interface RigidBody {
   readonly id: number;
   readonly label?: string;

@@ -16,6 +16,28 @@ describe('World CPU-ref NeDORigid + Articulations + Two-Way Coupling', () => {
     world.dispose();
   });
 
+  it('rejects stale rigid handle reads after a different body takes its slot', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', rigid: true, gravity: [0, 0, 0] });
+    try {
+      const removed = world.addRigidBody({ position: [1, 0, 0] });
+      const survivor = world.addRigidBody({ position: [9, 0, 0] });
+      await survivor.readState(); // Establish the original slot indices.
+      world.removeRigidBody(removed);
+      expect(removed.isDisposed).toBe(true);
+      await expect(removed.readState()).rejects.toThrow(ConfigValidationError);
+      expect((await survivor.readState()).position).toEqual([9, 0, 0]); // Compact slots.
+
+      expect(() => removed.getPosition()).toThrow(ConfigValidationError);
+      expect(() => removed.getRotation()).toThrow(ConfigValidationError);
+      expect(() => removed.getLinearVelocity()).toThrow(ConfigValidationError);
+      expect(() => removed.getAngularVelocity()).toThrow(ConfigValidationError);
+      world.dispose();
+      expect(() => survivor.getPosition()).toThrow(ConfigValidationError);
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('simulates a 3-link revolute articulated chain with tight joint anchors (<5 mm)', async () => {
     const world = await createWorld({
       backend: 'cpu-ref',
