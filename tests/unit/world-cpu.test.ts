@@ -357,6 +357,25 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     expect(await run(true)).toEqual(await run(false));
   });
 
+  it('does not delay a 120 Hz physics tick at the 144 Hz frame boundary', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', fixedDt: 1 / 120, gravity: [0, 0, 0] });
+    try {
+      const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+      world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+      const cumulative = [];
+      for (let frame = 1; frame <= 12; frame++) {
+        world.advance(1 / 144);
+        cumulative.push(world.stepCount);
+      }
+      expect(cumulative).toEqual(Array.from({ length: 12 }, (_, i) => Math.floor((i + 1) * 120 / 144)));
+
+      // Do not change the result for a frame that genuinely falls short of a full step.
+      expect(world.advance((1 - 1e-8) * world.fixedDt)).toBe(0);
+      expect(world.advance(2e-8 * world.fixedDt)).toBe(1);
+    } finally {
+      world.dispose();
+    }
+  });
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0
