@@ -526,7 +526,7 @@ function animate(dt: number) {
   - `createTetBox({ size, cells })` (Kuhn-split 6-tet/cell positive-volume generator)
   - `createTetSphere({ radius, resolution })` (valid positive-volume tetrahedral sphere)
   - `validateClothMesh(positions, indices)` & `validateTetMesh(positions, tets)` returning structured diagnostics (`degenerateIndices`, `invertedTets`, `nonManifoldEdges`, `unreferencedVertices`).
-  - `weldSurfaceMesh(positions, indices, tolerance)` returning `{ simPositions, simIndices, renderToSim }`.
+  - `weldSurfaceMesh(positions, indices, tolerance)` returning `{ simPositions, simTriangles, renderToSim }`. The grid is a lookup only; welds use Euclidean distance to a retained vertex.
   - `computeBarycentricEmbedding(surfacePositions, tetPositions, tets)` for binding arbitrary high-res visual meshes to coarse tet cages!
 - **Named Physical Presets**: `ClothPresets` (`silk`, `cotton`, `denim`, `canvas`) and `SoftBodyPresets` (`jelly`, `rubber`, `foam`, `firmGel`).
 - **Mutation Batching & Dirty Rebuild Policy**: Adding/removing bodies marks GPU topology dirty and triggers a clean automatic rebuild at the start of the next `step()` / `advance()`—avoiding redundant N² buffer reallocations when spawning 10 bodies during scene setup.

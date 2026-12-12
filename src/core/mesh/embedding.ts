@@ -25,7 +25,8 @@ export interface BarycentricEmbedding {
 }
 
 /**
- * Weld coincident vertices within `tolerance` meters (default 1e-5 m).
+ * Weld vertices within Euclidean distance `tolerance` meters (default 1e-5 m).
+ * Choose the earliest retained vertex in range rather than chaining through removed vertices.
  * Preserves triangle winding and removes degenerate zero-index triangles created by welding.
  */
 export function weldSurfaceMesh(
@@ -34,8 +35,9 @@ export function weldSurfaceMesh(
   tolerance = 1e-5,
 ): WeldedMeshResult {
   const numRenderVerts = positions.length / 3;
-  const invTol = tolerance > 0 ? 1.0 / tolerance : 1e6;
-  const bucketMap = new Map<string, number>();
+  const radius = tolerance > 0 ? tolerance : 1e-6;
+  const radiusSq = radius * radius;
+  const bucketMap = new Map<string, number[]>();
   const simPosList: number[] = [];
   const renderToSim = new Uint32Array(numRenderVerts);
 
@@ -43,14 +45,36 @@ export function weldSurfaceMesh(
     const x = positions[i * 3];
     const y = positions[i * 3 + 1];
     const z = positions[i * 3 + 2];
-    const qx = Math.round(x * invTol);
-    const qy = Math.round(y * invTol);
-    const qz = Math.round(z * invTol);
-    const key = `${qx},${qy},${qz}`;
-    let simId = bucketMap.get(key);
-    if (simId === undefined) {
+    const qx = Math.floor(x / radius);
+    const qy = Math.floor(y / radius);
+    const qz = Math.floor(z / radius);
+    let simId = Infinity;
+    // The grid narrows the search; actual distance decides whether a vertex welds.
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const bucket = bucketMap.get(`${qx + dx},${qy + dy},${qz + dz}`);
+          if (!bucket) continue;
+          for (const id of bucket) {
+            if (id >= simId) break;
+            const k = id * 3;
+            const vx = x - simPosList[k];
+            const vy = y - simPosList[k + 1];
+            const vz = z - simPosList[k + 2];
+            if (vx * vx + vy * vy + vz * vz <= radiusSq) {
+              simId = id;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (simId === Infinity) {
       simId = simPosList.length / 3;
-      bucketMap.set(key, simId);
+      const key = `${qx},${qy},${qz}`;
+      const bucket = bucketMap.get(key);
+      if (bucket) bucket.push(simId);
+      else bucketMap.set(key, [simId]);
       simPosList.push(x, y, z);
     }
     renderToSim[i] = simId;

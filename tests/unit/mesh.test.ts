@@ -114,6 +114,29 @@ describe('Mesh primitives, validation, topology, filters, welding, and embedding
     }
   });
 
+  it('welds a near-duplicate UV seam even across spatial bucket boundaries', () => {
+    const tolerance = 1e-4;
+    for (const x of [0.49 * tolerance, -0.51 * tolerance, 0.99 * tolerance, -1.01 * tolerance]) {
+      const positions = new Float32Array([
+        x, 0, 0,  1, 0, 0,  x, 1, 0,
+        x + 0.02 * tolerance, 0, 0,  x + 0.02 * tolerance, 1, 0,  -1, 0, 0,
+      ]);
+      const welded = weldSurfaceMesh(positions, new Uint32Array([0, 1, 2, 4, 5, 3]), tolerance);
+      expect(welded.simVertexCount).toBe(4);
+      expect(Array.from(welded.renderToSim)).toEqual([0, 1, 2, 0, 2, 3]);
+      expect(Array.from(welded.simTriangles)).toEqual([0, 1, 2, 2, 3, 0]);
+    }
+  });
+
+  it('keeps vertices farther apart than the weld tolerance in the same bucket distinct', () => {
+    const tolerance = 1e-4;
+    const d = 0.49 * tolerance;
+    const positions = new Float32Array([-d, -d, 0,  d, d, 0,  0, 1, 0]);
+    const welded = weldSurfaceMesh(positions, new Uint32Array([0, 1, 2]), tolerance);
+    expect(welded.simVertexCount).toBe(3);
+    expect(Array.from(welded.simTriangles)).toEqual([0, 1, 2]);
+  });
+
   it('evaluates tet and cloth surface sockets accurately under rigid rotation and deformation', () => {
     const box = createTetBox({ size: [0.4, 0.4, 0.4], cells: [2, 2, 2], center: [0, 0, 0] });
     const socket = createTetSurfaceSocket([0.1, 0.2, 0.05], [0, 1, 0], box.positions, box.tetrahedra);
