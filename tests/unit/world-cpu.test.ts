@@ -376,6 +376,22 @@ describe('World public API lifecycle & CPU reference simulation', () => {
       world.dispose();
     }
   });
+
+  it('rejects fractional and nonfinite vertex indices in spring and grab anchors', async () => {
+    const world = await createWorld({ backend: 'cpu-ref' });
+    try {
+      const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+      const body = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+      for (const index of [1.5, NaN]) {
+        expect(() => body.grab(index, [0, 0, 0])).toThrow(ConfigValidationError);
+        expect(() => world.addSpring({ body, vertices: [0, index], weights: [0.5, 0.5], target: [0, 0, 0] }))
+          .toThrow(ConfigValidationError);
+      }
+      world.addSpring({ body, vertices: [0, 1], weights: [0.5, 0.5], target: [0, 0, 0] }).dispose();
+    } finally {
+      world.dispose();
+    }
+  });
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0

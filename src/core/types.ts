@@ -566,9 +566,9 @@ export type ColliderDescriptor =
 
 export interface SpringDescriptor {
   body: DeformableBody;
-  /** Single vertex index anchor (omit if providing `vertices`). */
+  /** Single integer vertex index in `[0, body.vertexCount)` (omit if providing `vertices`). */
   vertexIndex?: number;
-  /** Optional multi-vertex weighted anchor (up to 4 vertices, e.g. 3-node triangle or 4-node tet barycentric stencil). */
+  /** Optional weighted anchor using integer vertex indices in range (up to four vertices). */
   vertices?: Uint32Array | number[];
   /** Optional weights matching `vertices` (automatically normalized to sum to 1). */
   weights?: Float32Array | number[];
