@@ -61,7 +61,7 @@ Based on an independent audit of the NeDO paper, official repository (`zhojyu/ne
 | Upstream Module (`zhojyu/nedo` / `newton-neural#8`) | Web Library Equivalent | Notes / Implementation Status |
 | --- | --- | --- |
 | `nedo/nn/network.py` & `fused.py` | `src/core/gpu/shaders/nn*.wgsl` + `src/core/cpu/nnRef.ts` | Exact parity with `LearnedOptimizer(96, 1)` + multi-group statistics generalization + 2D register-tiled FP32 / `shader-f16` GEMM kernels. |
-| `nedo/model.py` (`ModelBuilder`, `TetModelBuilder`) | `src/core/mesh/` (`buildClothTopology`, `buildTetTopology`, validators) | Adds strict validation, winding repair, UV-seam welding, and barycentric render-mesh embedding. |
+| `nedo/model.py` (`ModelBuilder`, `TetModelBuilder`) | `src/core/mesh/` (`buildClothTopology`, `buildTetTopology`, validators) | Adds strict validation, winding repair, UV-seam welding, and barycentric render-mesh embedding. Tet validation rejects repeated elements regardless of vertex ordering. |
 | `nedo/energy/kernels.py` (`stretching`, `bending`, `vertex_gradient`) | `src/core/gpu/shaders/energy{Cloth,ClothBend,Vertex}.wgsl`, `gatherGrad.wgsl` | Generalized from Y-only gravity to arbitrary 3D `gravity` vector + per-vertex external forces + Rayleigh strain-rate damping + per-body materials. |
 | `nedo/energy/tet.py` (Stable Neo-Hookean) | `src/core/gpu/shaders/energyTet.wgsl` | Supports heterogeneous per-tet density/stiffness scales, Rayleigh damping, soft C¹ Jacobian barrier, and simultaneous cloth + tet bodies in one world. |
 | `nedo/energy/contact.py` (`contact_potential`, `friction_work`) | `src/core/gpu/shaders/energyContact{Vt,Ee}.wgsl` | Exact C² cubic barrier + C¹ smoothed Coulomb friction for analytic colliders, BVH trimeshes, and VT/EE self/inter-body pairs. |

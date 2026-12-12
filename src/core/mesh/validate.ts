@@ -237,6 +237,7 @@ export function validateTetMesh(
   }
 
   const used = new Uint8Array(numVerts);
+  const firstTetByVertexSet = new Map<string, number>();
   for (let t = 0; t < numTets; t++) {
     const i0 = tetrahedra[t * 4];
     const i1 = tetrahedra[t * 4 + 1];
@@ -259,6 +260,21 @@ export function validateTetMesh(
       });
       continue;
     }
+
+    // Count each volume element once, regardless of vertex order. A duplicate
+    // doubles its mass and looks like an interior neighbor on all four faces.
+    const key = [i0, i1, i2, i3].sort((a, b) => a - b).join(',');
+    const first = firstTetByVertexSet.get(key);
+    if (first !== undefined) {
+      issues.push({
+        kind: 'duplicate_tetrahedron',
+        elementIndex: t,
+        message: `Tetrahedron ${t} duplicates tetrahedron ${first}. Remove the repeated volume element.`,
+      });
+      if (issues.length >= 64) break;
+      continue;
+    }
+    firstTetByVertexSet.set(key, t);
 
     used[i0] = 1;
     used[i1] = 1;

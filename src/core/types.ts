@@ -64,6 +64,7 @@ export interface MeshValidationIssue {
     | 'non_manifold_edge'
     | 'inverted_tetrahedron'
     | 'degenerate_tetrahedron'
+    | 'duplicate_tetrahedron'
     | 'unreferenced_vertex'
     | 'duplicate_vertex_index';
   readonly elementIndex: number;

@@ -80,6 +80,16 @@ describe('Mesh primitives, validation, topology, filters, welding, and embedding
     expect(filters.vtExcluded.rowPtr[1] - filters.vtExcluded.rowPtr[0]).toBeGreaterThanOrEqual(2);
   });
 
+  it('rejects duplicate tetrahedra even when their positive winding is permuted', () => {
+    const positions = new Float32Array([0, 0, 0,  1, 0, 0,  0, 1, 0,  0, 0, 1]);
+    expect(validateTetMesh(positions, new Uint32Array([0, 1, 2, 3])).valid).toBe(true);
+    const duplicate = new Uint32Array([0, 1, 2, 3,  1, 2, 0, 3]);
+    const report = validateTetMesh(positions, duplicate);
+    expect(report.valid).toBe(false);
+    expect(report.issues).toContainEqual(expect.objectContaining({ kind: 'duplicate_tetrahedron', elementIndex: 1 }));
+    expect(() => buildTetTopology(positions, duplicate)).toThrow(MeshValidationError);
+  });
+
   it('welds UV-seam duplicate vertices and embeds surface vertices in a tet cage accurately', () => {
     // Two triangles sharing an edge with duplicated seam vertices
     const dupPos = new Float32Array([
