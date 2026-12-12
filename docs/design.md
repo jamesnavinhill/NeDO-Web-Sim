@@ -295,6 +295,8 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
   - Bindings using `renderToSim` remap smooth simulation normals as well as positions on all backends, so UV splits do not create lighting seams in CPU-ref.
   - `createThreeSyncGroup` (`src/three/ThreeBinding.ts`) batches `advance`/`step`, all active GPU-skinned visual meshes (1 shared compute pass, skipping settled disabled `'webgpu-direct'` pooled bodies only after encoding their disabled epoch so async fallback bindings still finish readback), all vertex/normal buffer copies, and optional non-blocking `bodyAabbs` readbacks (`autoUpdateBounds: true`, guarded against pre-substep, disabled, and caller-owned external-encoder submissions) into 1 `GPUCommandEncoder` and 1 `queue.submit()`.
 
+  - The nonblocking bounds readback uses the cage sphere for direct meshes and expands it for barycentric extrapolation, so visual skin outside the cage remains inside the frustum bounds.
+
 ### 4.5 Precision Policy (`fp32` vs `f16`)
 
 - **Default: `precision: 'fp32'`** — runs on 100% of WebGPU devices, guarantees numerical parity (`< 1e-5` relative error vs PyTorch FP32 reference).

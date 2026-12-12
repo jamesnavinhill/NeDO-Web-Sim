@@ -92,6 +92,7 @@ interface PreparedDirectSync {
 
 interface InternalThreeBinding extends ThreeBinding {
   _prepareDirectSync(encoder?: GPUCommandEncoder): PreparedDirectSync | null;
+  readonly _skinBounds?: { absWeightSum: number; weightSumError: number };
 }
 
 export interface ThreeSyncGroupOptions {
@@ -107,6 +108,7 @@ export interface ThreeSyncGroupOptions {
    * Periodically sync tight GPU world AABBs (`bodyAabbs`) into each enabled binding's `geometry.boundingSphere`
    * via a non-blocking single-in-flight readback (once at least one substep has executed at the body's current
    * lifecycle epoch) so `mesh.frustumCulled = true` tracks moving and deforming bodies with zero CPU-GPU stalls.
+   * For barycentric skins with vertices outside the cage, the sphere is expanded conservatively.
    * Runs automatically on `advanceAndSync()`, `stepAndSync()`, and `sync()` without an external encoder;
    * skipped when passing a caller-owned `externalEncoder` to `sync(encoder)` (since `mapAsync` cannot safely
    * begin before the caller submits `encoder`).
@@ -270,6 +272,19 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
       : null;
 
   const renderVertCount = posAttr.count;
+  let skinBounds: InternalThreeBinding['_skinBounds'];
+  if (embedding) {
+    // Precompute the worst affine extrapolation for this visual mesh.
+    let absWeightSum = 1;
+    let weightSumError = 0;
+    for (let i = 0; i < embedding.weights.length; i += 4) {
+      const a = embedding.weights[i], b = embedding.weights[i + 1];
+      const c = embedding.weights[i + 2], d = embedding.weights[i + 3];
+      absWeightSum = Math.max(absWeightSum, Math.abs(a) + Math.abs(b) + Math.abs(c) + Math.abs(d));
+      weightSumError = Math.max(weightSumError, Math.abs(a + b + c + d - 1));
+    }
+    skinBounds = { absWeightSum, weightSumError };
+  }
   const rendererDevice = getWebGPUDevice(renderer);
   const sharedWebGPU = Boolean(
     rendererDevice && world.device && rendererDevice === world.device && world.backend === 'webgpu',
@@ -549,6 +564,7 @@ export function createThreeBinding(options: ThreeBindingOptions): ThreeBinding {
     mesh,
 
     _prepareDirectSync: prepareDirectSync,
+    _skinBounds: skinBounds,
 
     update(externalEncoder?: GPUCommandEncoder) {
       if (disposed || body.isDisposed || world.isDisposed) return;
@@ -733,7 +749,17 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
       const hx = Math.max(0, maxX - cx);
       const hy = Math.max(0, maxY - cy);
       const hz = Math.max(0, maxZ - cz);
-      const radius = Math.hypot(hx, hy, hz) + boundsPadding;
+      let radius = Math.hypot(hx, hy, hz);
+      const skin = (b as InternalThreeBinding)._skinBounds;
+      if (skin) {
+        const centerLength = Math.hypot(cx, cy, cz);
+        // For cage vertices v within R of center c:
+        // |sum(w*v) - c| <= sum(|w|)*R + |sum(w)-1|*|c|.
+        // Allow rounding for the four f32 products and three additions in skinning.
+        const roundoff = 8 * 2 ** -24 * skin.absWeightSum * (radius + centerLength);
+        radius = skin.absWeightSum * radius + skin.weightSumError * centerLength + roundoff;
+      }
+      radius += boundsPadding;
       const geom = b.mesh.geometry as BufferGeometry;
       if (!geom.boundingSphere) {
         geom.boundingSphere = new Sphere();

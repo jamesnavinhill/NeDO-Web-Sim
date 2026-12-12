@@ -899,6 +899,69 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.maxErrAfter).toBeLessThan(2e-4);
   });
 
+  test('auto bounds enclose extrapolated skin vertices outside their tetrahedral cage', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { THREE, THREE_GPU, Nedo, NedoThree } = window.__nedoHarness;
+      const renderer = new THREE_GPU.WebGPURenderer({ canvas: document.querySelector<HTMLCanvasElement>('#canvas-webgpu')! });
+      await renderer.init();
+      const device = NedoThree.getWebGPUDevice(renderer)!;
+      const world = await Nedo.createWorld({ device, gravity: [0, 0, 0], solverIterations: 2 });
+      const cage = Nedo.createTetBox({ size: [0.2, 0.2, 0.2], cells: [1, 1, 1], center: [0, 0.5, 0] });
+      const body = world.addSoftBody({ positions: cage.positions, tetrahedra: cage.tetrahedra });
+      const materials = new THREE.MeshBasicMaterial();
+      const bind = (positions: Float32Array) => {
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        const mesh = new THREE.Mesh(geometry, materials);
+        const embedding = Nedo.computeBarycentricEmbedding(positions, cage.positions, cage.tetrahedra);
+        return NedoThree.createThreeBinding({ renderer, world, body, mesh, embedding,
+          syncNormals: false, disableFrustumCulling: false });
+      };
+      const interior = bind(new Float32Array([0, 0.5, 0, 0.03, 0.5, 0, 0, 0.53, 0]));
+      const exterior = bind(new Float32Array([0.5, 0.5, 0, 0.6, 0.5, 0, 0.5, 0.6, 0]));
+      const group = NedoThree.createThreeSyncGroup({
+        renderer, world, bindings: [interior, exterior], autoUpdateBounds: true, boundsUpdateInterval: 1, boundsPadding: 0,
+      });
+      const staging = device.createBuffer({ size: 36, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      try {
+        group.stepAndSync();
+        const buffer = exterior.getGpuBuffers()?.position;
+        if (!buffer) throw new Error('Expected GPU-direct visual position buffer');
+        const enc = device.createCommandEncoder();
+        enc.copyBufferToBuffer(buffer, 0, staging, 0, 36);
+        device.queue.submit([enc.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        const positions = new Float32Array(staging.getMappedRange());
+        const deadline = performance.now() + 5000;
+        while (!exterior.mesh.geometry.boundingSphere && performance.now() < deadline) {
+          await new Promise<void>(resolve => setTimeout(resolve, 5));
+        }
+        const outer = exterior.mesh.geometry.boundingSphere;
+        const inner = interior.mesh.geometry.boundingSphere;
+        if (!outer || !inner) throw new Error('GPU bounds readback did not complete');
+        let outside = 0;
+        for (let i = 0; i < positions.length; i += 3) {
+          const d = Math.hypot(positions[i] - outer.center.x, positions[i + 1] - outer.center.y, positions[i + 2] - outer.center.z);
+          outside = Math.max(outside, d - outer.radius);
+        }
+        return { outside, innerRadius: inner.radius, frustumCulled: exterior.mesh.frustumCulled };
+      } finally {
+        staging.destroy();
+        group.dispose();
+        interior.dispose();
+        exterior.dispose();
+        interior.mesh.geometry.dispose();
+        exterior.mesh.geometry.dispose();
+        materials.dispose();
+        world.dispose();
+        renderer.dispose();
+      }
+    });
+    expect(result.frustumCulled).toBe(true);
+    expect(result.innerRadius).toBeCloseTo(Math.sqrt(3) * 0.1, 5);
+    expect(result.outside).toBeLessThan(1e-6);
+  });
+
   test('auto-updates Three.js boundingSphere from non-blocking GPU bodyAabbs for safe frustum culling', async ({
     page,
   }) => {
