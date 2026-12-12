@@ -309,6 +309,32 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     }
   });
 
+  it('rejects invalid pin indices for both new and live deformable bodies', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', gravity: [0, 0, 0] });
+    try {
+      const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+      const cage = createTetBox({ cells: [1, 1, 1], center: [2, 0.5, 0] });
+      for (const index of [-1, 1.5, NaN]) {
+        expect(() => world.addCloth({
+          positions: grid.positions, triangles: grid.triangles, pinnedVertices: [index],
+        })).toThrow(ConfigValidationError);
+        expect(() => world.addSoftBody({
+          positions: cage.positions, tetrahedra: cage.tetrahedra, pinnedVertices: [index],
+        })).toThrow(ConfigValidationError);
+      }
+      expect(world.getStats().bodyCount).toBe(0);
+      const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+      world.step();
+      expect(() => cloth.pinVertex(1.5, [3, 0, 0])).toThrow(ConfigValidationError);
+      expect(() => cloth.pinVertex(NaN)).toThrow(ConfigValidationError);
+      cloth.pinVertex(1, [0.51, 0.5, -0.5], { teleport: true });
+      world.step();
+      expect((await cloth.readPositions())[3]).toBeCloseTo(0.51, 6);
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0

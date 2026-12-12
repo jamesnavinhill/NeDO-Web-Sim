@@ -357,7 +357,7 @@ For Three.js `WebGLRenderer` and raw WebGL2 apps on WebGPU-capable browsers:
    - Synchronous hot loop: `world.advance(frameDt)`, `world.step()`, `body.applyForce()`, `collider.setTransform()`, `binding.update()`.
    - Device ownership: if caller passes `device`, `world.dispose()` **never** destroys it; if library created `device`, `world.dispose()` destroys it cleanly.
 3. **Zero per-frame heap allocations** in `advance()`, `step()`, `setTransform()`, `update()`.
-4. **Fail-fast validation with actionable errors** (`MeshValidationError`, `ConfigValidationError`, `WebGPUUnavailableError`, `DeviceLostError`) — invaluable for both humans and coding agents! Explicit substep counts and the accumulator cap are validated as safe integers so command counts and simulation clocks remain discrete. The shared frame accumulator ignores time passed while there are no deformable or rigid bodies, so a later spawn starts without an empty-world backlog.
+4. **Fail-fast validation with actionable errors** (`MeshValidationError`, `ConfigValidationError`, `WebGPUUnavailableError`, `DeviceLostError`) — invaluable for both humans and coding agents! Explicit substep counts and the accumulator cap are validated as safe integers so command counts and simulation clocks remain discrete. The shared frame accumulator ignores time passed while there are no deformable or rigid bodies, so a later spawn starts without an empty-world backlog. Cloth and soft-body pins accept only integer vertex indices in range, preventing fractional indices from becoming a different vertex in GPU patches.
 
 ### 6.2 Core API Surface (Target TypeScript Signatures)
 

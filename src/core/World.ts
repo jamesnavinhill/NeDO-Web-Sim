@@ -1783,7 +1783,9 @@ export class NedoWorld implements World {
     if (desc.pinnedVertices) {
       for (let k = 0; k < desc.pinnedVertices.length; k++) {
         const idx = desc.pinnedVertices[k];
-        if (idx >= N) throw new ConfigValidationError(`Pinned vertex index ${idx} out of bounds (< ${N}).`);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= N) {
+          throw new ConfigValidationError(`Pinned vertex index ${idx} must be an integer in [0, ${N}).`);
+        }
         pinned[idx] = 1;
       }
     }
@@ -1897,7 +1899,9 @@ export class NedoWorld implements World {
     if (desc.pinnedVertices) {
       for (let k = 0; k < desc.pinnedVertices.length; k++) {
         const idx = desc.pinnedVertices[k];
-        if (idx >= N) throw new ConfigValidationError(`Pinned vertex index ${idx} out of bounds (< ${N}).`);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= N) {
+          throw new ConfigValidationError(`Pinned vertex index ${idx} must be an integer in [0, ${N}).`);
+        }
         pinned[idx] = 1;
       }
     }
@@ -2026,10 +2030,10 @@ export class NedoWorld implements World {
 
       pinVertex(vertexIndex: number, target?: Vec3Tuple, options?: KinematicTransformOptions) {
         if (rec.disposed || world._isDisposed) return;
-        world.wakeGroup(rec.solverGroup);
-        if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
-          throw new ConfigValidationError(`pinVertex index ${vertexIndex} out of bounds (< ${rec.vertexCount}).`);
+        if (!Number.isInteger(vertexIndex) || vertexIndex < 0 || vertexIndex >= rec.vertexCount) {
+          throw new ConfigValidationError(`pinVertex index ${vertexIndex} must be an integer in [0, ${rec.vertexCount}).`);
         }
+        world.wakeGroup(rec.solverGroup);
         const wasPinned = rec.pinned[vertexIndex] !== 0;
         const wasCaptured = rec.pinCapturedOnGpu[vertexIndex] !== 0;
         const teleport = options?.teleport === true;
@@ -2109,8 +2113,8 @@ export class NedoWorld implements World {
 
       unpinVertex(vertexIndex: number) {
         if (rec.disposed || world._isDisposed) return;
+        if (!Number.isInteger(vertexIndex) || vertexIndex < 0 || vertexIndex >= rec.vertexCount) return;
         world.wakeGroup(rec.solverGroup);
-        if (vertexIndex < 0 || vertexIndex >= rec.vertexCount) return;
         rec.pinned[vertexIndex] = 0;
         if ((rec.pinMovedMark[vertexIndex] & 2) !== 0) {
           rec.pinMovedMark[vertexIndex] &= ~2;
