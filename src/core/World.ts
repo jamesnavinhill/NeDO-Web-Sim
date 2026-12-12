@@ -407,6 +407,7 @@ interface InternalAttachment {
   deformable: InternalBodyRecord;
   localVertex: number;
   localPoint: [number, number, number];
+  capturedLocalPoint?: GPUBuffer;
   stiffness: number;
   damping: number;
   enabled: boolean;
@@ -2879,7 +2880,10 @@ export class NedoWorld implements World {
     this.stitches = this.stitches.filter((s) => s.bodyA !== rec && s.bodyB !== rec);
     if (this.attachments.some((a) => a.deformable === rec)) {
       for (const a of this.attachments) {
-        if (a.deformable === rec) a.disposed = true;
+        if (a.deformable === rec) {
+          this.releaseAttachmentCapture(a);
+          a.disposed = true;
+        }
       }
       this.attachments = this.attachments.filter((a) => !a.disposed);
       this.markRigidTopologyDirty();
@@ -3333,7 +3337,10 @@ export class NedoWorld implements World {
     }
     this.joints = this.joints.filter((j) => !j.disposed);
     for (const a of this.attachments) {
-      if (a.body === rec) a.disposed = true;
+      if (a.body === rec) {
+        this.releaseAttachmentCapture(a);
+        a.disposed = true;
+      }
     }
     this.attachments = this.attachments.filter((a) => !a.disposed);
     this.rigidTopologyDirty = true;
@@ -3486,6 +3493,13 @@ export class NedoWorld implements World {
     };
   }
 
+  private releaseAttachmentCapture(attachment: InternalAttachment): void {
+    if (attachment.capturedLocalPoint) {
+      this.gpu?.getRigidPipeline()?.releaseAttachmentLocalPoint(attachment.capturedLocalPoint);
+      attachment.capturedLocalPoint = undefined;
+    }
+  }
+
   addAttachment(desc: AttachmentDescriptor): AttachmentHandle {
     this.assertNotDisposed();
     this.assertRigidEnabled();
@@ -3511,16 +3525,26 @@ export class NedoWorld implements World {
 
     this.snapshotLiveRigidBodiesToRecords();
     let localPoint: [number, number, number];
+    let capturedLocalPoint: GPUBuffer | undefined;
     if (desc.localPoint) {
       localPoint = [desc.localPoint[0], desc.localPoint[1], desc.localPoint[2]];
     } else {
       const v3 = desc.vertexIndex * 3;
-      const vx = defRec.positions[v3];
-      const vy = defRec.positions[v3 + 1];
-      const vz = defRec.positions[v3 + 2];
-      const bPos = desc.body.getPosition();
-      const bRot = desc.body.getRotation();
-      localPoint = quatRotateInv(bRot, [vx - bPos[0], vy - bPos[1], vz - bPos[2]]);
+      const particle: [number, number, number] = [defRec.positions[v3], defRec.positions[v3 + 1], defRec.positions[v3 + 2]];
+      const posMass = this.gpu?.posMassBuffer ?? null;
+      const mask = (posMass && defRec.hasLiveState ? 1 : 0) |
+        (bodyRec.hasLiveState && !bodyRec.posDirtySinceSync ? 2 : 0) |
+        (bodyRec.hasLiveState && !bodyRec.rotDirtySinceSync ? 4 : 0);
+      capturedLocalPoint = this.gpu?.getRigidPipeline()?.captureAttachmentLocalPoint(
+        posMass, defRec.vertOffset + desc.vertexIndex, bodyRec.index, mask, particle, bodyRec.pos, bodyRec.rot,
+      ) ?? undefined;
+      if (capturedLocalPoint) {
+        localPoint = [0, 0, 0]; // GPU packing copies the captured xyz into this slot.
+      } else {
+        const bPos = desc.body.getPosition();
+        const bRot = desc.body.getRotation();
+        localPoint = quatRotateInv(bRot, [particle[0] - bPos[0], particle[1] - bPos[1], particle[2] - bPos[2]]);
+      }
     }
 
     const id = this.nextId++;
@@ -3530,6 +3554,7 @@ export class NedoWorld implements World {
       deformable: defRec,
       localVertex: desc.vertexIndex,
       localPoint,
+      capturedLocalPoint,
       stiffness,
       damping,
       enabled: desc.enabled ?? true,
@@ -3572,6 +3597,7 @@ export class NedoWorld implements World {
       dispose() {
         if (rec.disposed) return;
         rec.disposed = true;
+        world.releaseAttachmentCapture(rec);
         world.attachments = world.attachments.filter((a) => a !== rec);
         world.markRigidTopologyDirty();
         world.wakeGroup(rec.deformable.solverGroup);
@@ -5674,8 +5700,10 @@ export class NedoWorld implements World {
       const A = this.attachments.length;
       const attachments = new Float32Array(A * 8);
       const attU32 = new Uint32Array(attachments.buffer);
+      const capturedAnchors: Array<{ index: number; localPoint: GPUBuffer }> = [];
       for (let a = 0; a < A; a++) {
         const att = this.attachments[a];
+        if (att.capturedLocalPoint) capturedAnchors.push({ index: a, localPoint: att.capturedLocalPoint });
         const o = a * 8;
         attU32[o + 0] = att.body.index;
         attU32[o + 1] = att.deformable.vertOffset + att.localVertex;
@@ -5707,6 +5735,7 @@ export class NedoWorld implements World {
         jointControl,
         rigidShapes,
         attachments,
+        capturedAnchors,
         historyAtStepStart: this.rigidCfg.historyAtStepStart,
         rigidContactEnabled: this.rigidCfg.rigidContact,
         contactDetectionMargin: this.rigidCfg.contactDetectionMargin,

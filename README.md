@@ -22,7 +22,7 @@ A reusable, production-quality, web-native deformable, rigid-body, and articulat
     - Compound `sphere`, `box`, and `capsule` rigid bodies with automatic parallel-axis mass/COM/inertia calculation, exponential `angularDamping`, `RigidBody.reset()`, and 16-bit `collisionGroup` / `collisionMask` pair filtering
     - Plain-penalty articulation joints (`fixed`, `ball`, `revolute`, `prismatic`, `distance`) with PD drives, angle/distance limits, live `setTargetPosition()` / `setTargetVelocity()`, and `collideConnected` control
     - Full GPU dynamic **rigid–rigid contact manifolds** across all 6 primitive pairs (including SAT + Sutherland–Hodgman 4-point box–box clipping and piecewise-quadratic capsule–box) plus dynamic rigid bodies against static/kinematic analytic `plane`, `sphere`, `capsule`, `box`, and `cylinder` colliders, with indirect GPU dispatch and automatic `2×` overflow buffer growth
-    - Two-way rigid ↔ cloth/soft-body contact coupling + DAT anti-tunneling truncation + two-way particle–rigid-body `addAttachment()` springs, all inside a single shared `GPUComputePassEncoder`
+    - Two-way rigid ↔ cloth/soft-body contact coupling + DAT anti-tunneling truncation + two-way particle–rigid-body `addAttachment()` springs, all inside a single shared `GPUComputePassEncoder` Omit `localPoint` to capture a live vertex in the rigid body’s local frame, without a GPU readback.
 - **Pretrained weights bundled** (`nedo-2026-12-05`, 113,574 params; lazy-loaded `nedo-rigid-pr8`, 455,048 params; optional local-frame `nedo-deformable-local-pr8`, 113,380 params — all Apache-2.0) in compact binary `.nedw` v1/v2 FP32 & FP16 formats with CRC32 verification.
 
 ---

@@ -735,7 +735,7 @@ To support dynamic rigid bodies, multi-body stacking, articulated chains/gripper
 - **Two-Way Rigid ↔ Deformable Coupling & Attachments**:
   - Live rigid `bodyPose` syncs into `shapeWorld` inside the single coupled `GPUComputePassEncoder`.
   - Deformable vertices interact with dynamic rigid shapes via C² cubic contact barrier + C¹ Coulomb friction (`rigidCoupling.wgsl`) with equal-and-opposite reaction forces and torques accumulated onto `bodyForceTorqueAtomic` via CAS `atomicAddF32`, plus anti-tunneling DAT truncation (`rigidDatTruncate.wgsl`).
-  - Two-way particle–rigid-body spring-damper attachments (`world.addAttachment()`, `rigidAttachments.wgsl`) couple cloth or soft-body vertices directly to local points on dynamic or kinematic rigid bodies.
+  - Two-way particle–rigid-body spring-damper attachments (`world.addAttachment()`, `rigidAttachments.wgsl`) couple cloth or soft-body vertices directly to local points on dynamic or kinematic rigid bodies. If an attachment omits `localPoint`, a one-shot GPU capture records the current vertex and body pose in queue order. Its local anchor is copied into later topology uploads; no per-substep capture or CPU readback is needed.
 
 ### 11.3 Dynamic Rigid–Rigid & Rigid–Analytic Contact Manifolds (Phase 3)
 
