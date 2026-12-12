@@ -6,6 +6,36 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
     await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
   });
 
+  test('a pending rigid pose read keeps its body across topology compaction', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu', rigid: true, gravity: [0, 0, 0] });
+      try {
+        const first = world.addRigidBody({ position: [1, 0, 0], kinematic: true });
+        const survivor = world.addRigidBody({ position: [9, 0, 0], kinematic: true });
+        world.step();
+        const before = await survivor.readState();
+        const pending = Promise.all([first.readState(), survivor.readState()]);
+        world.removeRigidBody(first);
+        world.step(); // Rebuild synchronously before either readback can settle.
+        const [removedSnapshot, during] = await pending;
+        const removedReadRejected = await first.readState().then(
+          () => false,
+          (error: unknown) => error instanceof Nedo.ConfigValidationError,
+        );
+        const after = await survivor.readState();
+        return { before, during, after, removedSnapshot, removedReadRejected };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(result.before.position).toEqual([9, 0, 0]);
+    expect(result.during).toEqual(result.before);
+    expect(result.after).toEqual(result.before);
+    expect(result.removedSnapshot.position).toEqual([1, 0, 0]);
+    expect(result.removedReadRejected).toBe(true);
+  });
+
   test('matches CPU reference on WebGPU (step-1 < 1e-5, 10-step chain < 5e-4, 10-step plane drop < 1e-4)', async ({
     page,
   }) => {
