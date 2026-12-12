@@ -58,6 +58,7 @@ export interface PackedRigidWorldData {
   jointControl: Float32Array;   // [J * 4]  (targetQ, targetQd, anglePrev, 0)
   rigidShapes: Float32Array;    // [S * 16] (4 vec4s/shape)
   attachments: Float32Array;    // [A * 8]  (2 vec4s/attachment)
+  capturedAnchors?: readonly { index: number; localPoint: GPUBuffer }[];
   historyAtStepStart: 'carry' | 'clear' | 'keep_scale' | 'reset_scale';
   rigidContactEnabled?: boolean;
   contactDetectionMargin?: number;
@@ -247,6 +248,7 @@ export class RigidGpuPipeline {
 
   private topo: RigidTopologyResources | null = null;
   private disposed = false;
+  private readonly capturedAnchors = new Set<GPUBuffer>();
 
   constructor(device: GPUDevice, weights: ParsedNedoWeights, precision: 'fp32' | 'f16' = 'fp32') {
     this.device = device;
@@ -340,6 +342,66 @@ export class RigidGpuPipeline {
       void this.device.queue.onSubmittedWorkDone().then(() => {
         for (const b of batch) b.destroy();
       });
+    }
+  }
+
+  /**
+   * Freeze a default anchor at the call's position in the GPU queue. Use
+   * record values for fields that have not yet been uploaded to live slots.
+   */
+  captureAttachmentLocalPoint(
+    posMass: GPUBuffer | null,
+    vertexIndex: number,
+    bodyIndex: number,
+    mask: number,
+    particle: readonly number[],
+    bodyPosition: readonly number[],
+    bodyRotation: readonly number[],
+  ): GPUBuffer | null {
+    if (this.disposed || mask === 0) return null;
+    const pose = this.topo?.bodyPose;
+    const dummy = posMass ?? pose;
+    if (!dummy) return null;
+    const dev = this.device;
+    const params = dev.createBuffer({
+      label: 'nedo-capture-attachment-params', size: 64,
+      usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true,
+    });
+    const data = params.getMappedRange();
+    new Uint32Array(data).set([vertexIndex, bodyIndex, mask]);
+    const values = new Float32Array(data);
+    values.set(particle, 4);
+    values.set(bodyPosition, 8);
+    values.set(bodyRotation, 12);
+    params.unmap();
+    const localPoint = createStorageBuffer(dev, 'nedo-captured-attachment-anchor', 16);
+    const pipe = this.pipes.pCaptureAttachment;
+    const bindings = dev.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: params } },
+        { binding: 1, resource: { buffer: posMass ?? dummy } },
+        { binding: 2, resource: { buffer: pose ?? dummy } },
+        { binding: 3, resource: { buffer: localPoint } },
+      ],
+    });
+    const enc = dev.createCommandEncoder({ label: 'nedo-capture-attachment-anchor' });
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, bindings);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    dev.queue.submit([enc.finish()]);
+    this.capturedAnchors.add(localPoint);
+    // The uniform is only used by this submitted command.
+    void dev.queue.onSubmittedWorkDone().then(() => params.destroy(), () => params.destroy());
+    return localPoint;
+  }
+
+  releaseAttachmentLocalPoint(point: GPUBuffer): void {
+    if (this.capturedAnchors.delete(point)) {
+      // Capture and topology migration submits are already ordered on this queue.
+      void this.device.queue.onSubmittedWorkDone().then(() => point.destroy(), () => point.destroy());
     }
   }
 
@@ -732,10 +794,11 @@ export class RigidGpuPipeline {
       bgWakeAttachmentsStickyRef: null,
     };
 
-    if (oldTopo && ((migrations && migrations.length > 0) || (jointMigrations && jointMigrations.length > 0))) {
+    if (data.capturedAnchors?.length ||
+        (oldTopo && ((migrations && migrations.length > 0) || (jointMigrations && jointMigrations.length > 0)))) {
       const migEnc = dev.createCommandEncoder({ label: 'nedo-rigid-migrate' });
       let anyCopy = false;
-      if (migrations) {
+      if (oldTopo && migrations) {
         for (let i = 0; i < migrations.length; i++) {
           const m = migrations[i];
           if (m.oldIndex < 0 || m.oldIndex >= oldTopo.numBodies || m.newIndex < 0 || m.newIndex >= B) continue;
@@ -792,12 +855,18 @@ export class RigidGpuPipeline {
           }
         }
       }
-      if (jointMigrations && J > 0 && oldTopo.numJoints > 0) {
+      if (oldTopo && jointMigrations && J > 0 && oldTopo.numJoints > 0) {
         for (let i = 0; i < jointMigrations.length; i++) {
           const jm = jointMigrations[i];
           if (jm.oldIndex < 0 || jm.oldIndex >= oldTopo.numJoints || jm.newIndex < 0 || jm.newIndex >= J) continue;
           // Preserve GPU-maintained unwrapped anglePrev (jointControl.z at byte offset +8, 4 bytes)
           migEnc.copyBufferToBuffer(oldTopo.jointControl, jm.oldIndex * 16 + 8, jointControl, jm.newIndex * 16 + 8, 4);
+          anyCopy = true;
+        }
+      }
+      if (data.capturedAnchors) {
+        for (const { index, localPoint } of data.capturedAnchors) {
+          migEnc.copyBufferToBuffer(localPoint, 0, attachments, index * 32 + 16, 12);
           anyCopy = true;
         }
       }
@@ -1850,6 +1919,8 @@ export class RigidGpuPipeline {
     if (this.disposed) return;
     this.disposed = true;
     this.destroyTopology(false);
+    for (const anchor of this.capturedAnchors) anchor.destroy();
+    this.capturedAnchors.clear();
     for (const b of this.retiredBuffers) b.destroy();
     this.retiredBuffers = [];
     for (const b of [

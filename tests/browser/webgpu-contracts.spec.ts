@@ -259,6 +259,65 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(cumulative).toEqual([0, 1, 2, 3, 4, 5]);
   });
 
+  test('default attachment captures a live cloth vertex without a prior CPU readback', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        backend: 'webgpu', rigid: true, gravity: [0, 0, 0], solverIterations: 2,
+        contact: { dat: false, selfContact: false },
+      });
+      const device = world.device!;
+      const initialVelocities = new Float32Array([2, 0, 0, 2, 0, 0, 2, 0, 0, 2, 0, 0]);
+      const makeBody = (x: number) => {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1, center: [x, 0.5, 0] });
+        return world.addCloth({ positions: grid.positions, triangles: grid.triangles, initialVelocities });
+      };
+      const autoBody = makeBody(0);
+      const explicitBody = makeBody(0);
+      const autoAnchor = world.addRigidBody({ position: [0, 0, 0], kinematic: true });
+      const explicitAnchor = world.addRigidBody({ position: [0, 0, 0], kinematic: true });
+      const staging = device.createBuffer({ size: 12, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      try {
+        world.step(24);
+        const view = explicitBody.getPositionBufferView();
+        const enc = device.createCommandEncoder();
+        enc.copyBufferToBuffer(view.buffer, view.byteOffset, staging, 0, 12);
+        device.queue.submit([enc.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        const p = new Float32Array(staging.getMappedRange());
+        const vertex = [p[0], p[1], p[2]] as const;
+        staging.unmap();
+        // Force a pending topology rebuild so a queued body write must override
+        // the older GPU rigid pose during capture.
+        const temporary = world.addRigidBody({ position: [5, 0, 0], kinematic: true });
+        const s = Math.SQRT1_2;
+        autoAnchor.setTransform([0.02, 0, 0], [0, 0, s, s]);
+        explicitAnchor.setTransform([0.02, 0, 0], [0, 0, s, s]);
+        const localPoint = [vertex[1], -(vertex[0] - 0.02), vertex[2]] as const;
+        const auto = world.addAttachment({ body: autoAnchor, deformable: autoBody, vertexIndex: 0 });
+        const explicit = world.addAttachment({ body: explicitAnchor, deformable: explicitBody, vertexIndex: 0, localPoint });
+        // A later transform should move the captured anchor, not recapture it.
+        autoAnchor.setTransform([0.04, 0, 0]);
+        explicitAnchor.setTransform([0.04, 0, 0]);
+        world.step(3);
+        world.removeRigidBody(temporary);
+        auto.setStiffness(9000);
+        explicit.setStiffness(9000);
+        world.step(3);
+        const a = await autoBody.readPositions();
+        const b = await explicitBody.readPositions();
+        auto.dispose();
+        explicit.dispose();
+        return { autoX: a[0], explicitX: b[0], moved: vertex[0] + 0.5 };
+      } finally {
+        staging.destroy();
+        world.dispose();
+      }
+    });
+    expect(result.moved).toBeGreaterThan(0.1);
+    expect(result.autoX).toBeCloseTo(result.explicitX, 3);
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {

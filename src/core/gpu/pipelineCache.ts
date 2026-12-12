@@ -61,6 +61,7 @@ import rigidNarrowphaseWgsl from './shaders/rigidNarrowphase.wgsl?raw';
 import rigidContactsEvalWgsl from './shaders/rigidContactsEval.wgsl?raw';
 import rigidCouplingWgsl from './shaders/rigidCoupling.wgsl?raw';
 import rigidAttachmentsWgsl from './shaders/rigidAttachments.wgsl?raw';
+import captureRigidAttachmentWgsl from './shaders/captureRigidAttachment.wgsl?raw';
 import rigidDatTruncateWgsl from './shaders/rigidDatTruncate.wgsl?raw';
 import rigidWakeShapesWgsl from './shaders/rigidWakeShapes.wgsl?raw';
 import rigidWakeAttachmentsWgsl from './shaders/rigidWakeAttachments.wgsl?raw';
@@ -208,6 +209,7 @@ export interface RigidPipelines {
   pContactsEval: GPUComputePipeline;
   pDeformableCoupling: GPUComputePipeline;
   pAttachments: GPUComputePipeline;
+  pCaptureAttachment: GPUComputePipeline;
   pDatTruncate: GPUComputePipeline;
   pWakeShapes: GPUComputePipeline;
   pWakeAttachments: GPUComputePipeline;
@@ -879,6 +881,7 @@ export function getRigidPipelinesSync(
     pContactsEval: mkSync(device, entry, 'rigidContactsEval', rigidContactsEvalWgsl, 'rigid_contacts_eval'),
     pDeformableCoupling: mkSync(device, entry, 'rigidCoupling', rigidCouplingWgsl, 'rigid_deformable_contacts'),
     pAttachments: mkSync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
+    pCaptureAttachment: mkSync(device, entry, 'captureRigidAttachment', captureRigidAttachmentWgsl, 'capture_rigid_attachment'),
     pDatTruncate: mkSync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
     pWakeShapes: mkSync(device, entry, 'rigidWakeShapes', rigidWakeShapesWgsl, 'rigid_wake_shapes'),
     pWakeAttachments: mkSync(device, entry, 'rigidWakeAttachments', rigidWakeAttachmentsWgsl, 'rigid_wake_attachments'),
@@ -942,6 +945,7 @@ export async function getRigidPipelinesAsync(
       pContactsEval,
       pDeformableCoupling,
       pAttachments,
+      pCaptureAttachment,
       pDatTruncate,
       pWakeShapes,
       pWakeAttachments,
@@ -973,6 +977,7 @@ export async function getRigidPipelinesAsync(
       mkAsync(device, entry, 'rigidContactsEval', rigidContactsEvalWgsl, 'rigid_contacts_eval'),
       mkAsync(device, entry, 'rigidCoupling', rigidCouplingWgsl, 'rigid_deformable_contacts'),
       mkAsync(device, entry, 'rigidAttachments', rigidAttachmentsWgsl, 'rigid_attachment_forces'),
+      mkAsync(device, entry, 'captureRigidAttachment', captureRigidAttachmentWgsl, 'capture_rigid_attachment'),
       mkAsync(device, entry, 'rigidDatTruncate', rigidDatTruncateWgsl, 'rigid_dat_truncate'),
       mkAsync(device, entry, 'rigidWakeShapes', rigidWakeShapesWgsl, 'rigid_wake_shapes'),
       mkAsync(device, entry, 'rigidWakeAttachments', rigidWakeAttachmentsWgsl, 'rigid_wake_attachments'),
@@ -1006,6 +1011,7 @@ export async function getRigidPipelinesAsync(
       pContactsEval,
       pDeformableCoupling,
       pAttachments,
+      pCaptureAttachment,
       pDatTruncate,
       pWakeShapes,
       pWakeAttachments,
