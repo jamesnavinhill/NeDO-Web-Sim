@@ -79,6 +79,43 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     expect(world.isDisposed).toBe(true);
   });
 
+  it('rejects malformed deformable reset snapshots atomically without mutating live state', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', gravity: [0, 0, 0] });
+    try {
+      const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+      const cage = createTetBox({ cells: [1, 1, 1], center: [2, 0.5, 0] });
+      const bodies = [
+        world.addCloth({ positions: grid.positions, triangles: grid.triangles, pinnedVertices: [0] }),
+        world.addSoftBody({ positions: cage.positions, tetrahedra: cage.tetrahedra }),
+      ];
+      world.step(1);
+      for (const body of bodies) {
+        const beforePos = await body.readPositions();
+        const beforeVel = await body.readVelocities();
+        const nextPos = beforePos.map((value, i) => value + (i % 3 === 0 ? 1 : 0));
+        const nextVel = new Float32Array(beforeVel.length).fill(0.25);
+
+        expect(() => body.reset(nextPos.subarray(0, 3))).toThrow(ConfigValidationError);
+        expect(() => body.reset(nextPos, new Float32Array(nextVel.length + 3))).toThrow(ConfigValidationError);
+        const badVel = nextVel.slice();
+        badVel[3] = Number.NaN;
+        expect(() => body.reset(nextPos, badVel)).toThrow(ConfigValidationError);
+        const badPos = nextPos.slice();
+        badPos[2] = Number.POSITIVE_INFINITY;
+        expect(() => body.reset(badPos, nextVel)).toThrow(ConfigValidationError);
+
+        expect(await body.readPositions()).toEqual(beforePos);
+        expect(await body.readVelocities()).toEqual(beforeVel);
+
+        body.reset(nextPos, nextVel);
+        expect(await body.readPositions()).toEqual(nextPos);
+        expect(await body.readVelocities()).toEqual(nextVel);
+      }
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0

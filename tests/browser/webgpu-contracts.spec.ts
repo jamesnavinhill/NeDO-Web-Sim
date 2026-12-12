@@ -878,7 +878,17 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
       const bNan = wNan.addCloth({ positions: big.positions, triangles: big.triangles });
       const bad = new Float32Array(big.positions);
       bad[bad.length - 1] = Number.NaN;
-      bNan.reset(bad);
+      let resetRejectedNan = false;
+      try {
+        bNan.reset(bad);
+      } catch (err) {
+        resetRejectedNan = err instanceof Nedo.ConfigValidationError;
+      }
+      // Build topology cleanly, then poison Z of the very last vertex directly in GPU posMass
+      wNan.step(1);
+      await wNan.device!.queue.onSubmittedWorkDone();
+      const gpuPosMass = (wNan as unknown as { gpu: { res: { posMass: GPUBuffer } } }).gpu.res.posMass;
+      wNan.device!.queue.writeBuffer(gpuPosMass, (big.vertexCount - 1) * 16 + 8, new Float32Array([Number.NaN]));
       let missedNan = 0;
       for (let k = 0; k < 10; k++) {
         wNan.step(1);
@@ -887,7 +897,7 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
       }
       wNan.dispose();
 
-      return { gpuErrors, stitchRmsMmS, stitchMaxGapMm, stitchContactPairs, tmPushUpMm, slept, wokeOnTrimesh, slept2, wokeOnStitch, missedNan };
+      return { gpuErrors, stitchRmsMmS, stitchMaxGapMm, stitchContactPairs, tmPushUpMm, slept, wokeOnTrimesh, slept2, wokeOnStitch, resetRejectedNan, missedNan };
     });
 
     expect(res.gpuErrors).toEqual([]);
@@ -899,6 +909,7 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(res.wokeOnTrimesh).toBe(true);
     expect(res.slept2).toBe(true);
     expect(res.wokeOnStitch).toBe(true);
+    expect(res.resetRejectedNan).toBe(true);
     expect(res.missedNan).toBe(0);
   });
 });
