@@ -182,6 +182,32 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(result).toEqual({ badAdd: true, afterBadAdd: 0, badRefit: true, nanRefit: true, finalCount: 1 });
   });
 
+  test('an invalid fractional GPU pin cannot move the adjacent valid vertex', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu', gravity: [0, 0, 0] });
+      try {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        world.step();
+        const expected = (await cloth.readPositions())[3];
+        let rejected = false;
+        try { cloth.pinVertex(1.5, [3, 0.5, -0.5], { teleport: true }); }
+        catch (error) { rejected = error instanceof Nedo.ConfigValidationError; }
+        world.step();
+        const afterInvalid = (await cloth.readPositions())[3];
+        cloth.pinVertex(1, [0.51, 0.5, -0.5], { teleport: true });
+        world.step();
+        return { rejected, expected, afterInvalid, afterValid: (await cloth.readPositions())[3] };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(Math.abs(result.afterInvalid - result.expected)).toBeLessThan(1e-3);
+    expect(result.rejected).toBe(true);
+    expect(result.afterValid).toBeCloseTo(0.51, 6);
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {

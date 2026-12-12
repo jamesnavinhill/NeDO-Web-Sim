@@ -413,7 +413,7 @@ export interface ClothDescriptor {
   initialVelocities?: Float32Array;
   /** Material parameters (defaults to ClothPresets.cotton). */
   material?: Partial<ClothMaterial>;
-  /** Optional pinned vertex indices. */
+  /** Optional pinned vertex indices, each an integer in `[0, vertexCount)`. */
   pinnedVertices?: Uint32Array | number[];
   /** Optional shared solver group ID (for multi-layer outfits sharing RMS/scale). */
   solverGroup?: number;
@@ -456,7 +456,7 @@ export interface SoftBodyDescriptor {
   tetDensity?: Float32Array;
   /** Optional per-tetrahedron stiffness multiplier (dimensionless, length = tetCount). */
   tetStiffnessScale?: Float32Array;
-  /** Optional pinned vertex indices. */
+  /** Optional pinned vertex indices, each an integer in `[0, vertexCount)`. */
   pinnedVertices?: Uint32Array | number[];
   /** Optional shared solver group ID. */
   solverGroup?: number;
@@ -992,7 +992,9 @@ export interface DeformableBody {
   /** Immediately wakes this body's solver group from sleep. */
   wake(): void;
 
+  /** Pins a vertex by integer index in `[0, vertexCount)`; invalid indices throw. */
   pinVertex(vertexIndex: number, target?: Vec3Tuple, options?: KinematicTransformOptions): void;
+  /** Unpins a vertex by integer index; invalid indices are ignored. */
   unpinVertex(vertexIndex: number): void;
   setPinTargets(indices: Uint32Array | number[], targets: Float32Array, options?: KinematicTransformOptions): void;
 
