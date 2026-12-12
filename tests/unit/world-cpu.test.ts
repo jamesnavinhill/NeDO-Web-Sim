@@ -8,6 +8,7 @@ import {
   createClothGrid,
   createTetBox,
   createWorld,
+  weldSurfaceMesh,
 } from '../../src/index.ts';
 import { createThreeBinding } from '../../src/three/index.ts';
 import { countTriangleIntersections } from '../../src/testing/index.ts';
@@ -159,6 +160,38 @@ describe('World public API lifecycle & CPU reference simulation', () => {
       clothStream.dispose();
       softStream.dispose();
     } finally {
+      world.dispose();
+    }
+  });
+
+  it('keeps CPU cloth normals smooth across a welded UV seam', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', gravity: [0, 0, 0] });
+    const geometry = new THREE.BufferGeometry();
+    try {
+      const corners = new Float32Array([0, 0, 0, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0.5]);
+      const triangles = new Uint32Array([0, 1, 2, 3, 4, 5]);
+      const { simPositions, simTriangles, renderToSim } = weldSurfaceMesh(corners, triangles);
+      const cloth = world.addCloth({ positions: simPositions, triangles: simTriangles });
+      geometry.setAttribute('position', new THREE.BufferAttribute(corners, 3));
+      geometry.setIndex(new THREE.BufferAttribute(triangles, 1));
+      const b = createThreeBinding({
+        renderer: { domElement: {} as HTMLCanvasElement }, world, body: cloth,
+        mesh: new THREE.Mesh(geometry), renderToSim,
+      });
+      try {
+        expect(renderToSim[0]).toBe(renderToSim[4]);
+        b.update();
+        const n = geometry.getAttribute('normal');
+        expect(n.getY(0)).toBeCloseTo(1 / Math.sqrt(5), 6);
+        expect(n.getZ(0)).toBeCloseTo(2 / Math.sqrt(5), 6);
+        expect([n.getX(4), n.getY(4), n.getZ(4)]).toEqual([n.getX(0), n.getY(0), n.getZ(0)]);
+        // Vertex not on the seam still receives only its own face normal.
+        expect(n.getZ(2)).toBeCloseTo(1, 6);
+      } finally {
+        b.dispose();
+      }
+    } finally {
+      geometry.dispose();
       world.dispose();
     }
   });

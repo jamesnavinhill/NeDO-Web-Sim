@@ -761,8 +761,8 @@ export class NedoWorld implements World {
     return rec.tetTopo.tets;
   }
 
-  /** Internal synchronous position copy for CPU-ref renderer bindings. */
-  _readBodyPositionsSync(body: DeformableBody, out: Float32Array): Float32Array {
+  /** Internal synchronous CPU-ref binding snapshot, optionally including smooth simulation normals. */
+  _readBodyPositionsSync(body: DeformableBody, out: Float32Array, outNormals?: Float32Array): Float32Array {
     this.ensureTopologyBuilt();
     const rec = this.bodyHandleMap.get(body);
     if (!rec || rec.disposed) throw new ConfigValidationError('Body does not belong to this World or was disposed.');
@@ -770,6 +770,9 @@ export class NedoWorld implements World {
       out.set(this.cpuState.positions.subarray(rec.vertOffset * 3, (rec.vertOffset + rec.vertexCount) * 3));
     } else {
       out.set(rec.positions);
+    }
+    if (outNormals) {
+      writeSmoothVertexNormals(out, rec.clothTopo?.faces ?? rec.tetTopo!.surfaceFaces, outNormals);
     }
     return out;
   }

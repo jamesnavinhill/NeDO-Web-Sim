@@ -6,6 +6,53 @@ test.describe('nedo-web-sim Three.js, WebGL & dynamic lifecycle integration', ()
     await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
   });
 
+  test('welded seam normals agree between CPU and WebGL readback bindings', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo, NedoThree, THREE } = window.__nedoHarness;
+      const cpu = await Nedo.createWorld({ backend: 'cpu-ref' });
+      const gpu = await Nedo.createWorld({ backend: 'webgpu' });
+      const renderer = new THREE.WebGLRenderer({ canvas: document.querySelector<HTMLCanvasElement>('#canvas-webgl')! });
+      try {
+        const sample = async (world: typeof cpu) => {
+          const corners = new Float32Array([0, 0, 0, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0.5]);
+          const triangles = new Uint32Array([0, 1, 2, 3, 4, 5]);
+          const { simPositions, simTriangles, renderToSim } = Nedo.weldSurfaceMesh(corners, triangles);
+          const body = world.addCloth({ positions: simPositions, triangles: simTriangles });
+          const geometry = NedoThree.createGeometryFromCloth(corners, triangles);
+          const material = new THREE.MeshBasicMaterial();
+          const mesh = new THREE.Mesh(geometry, material);
+          const b = NedoThree.createThreeBinding({ renderer, world, body, mesh, renderToSim });
+          try {
+            // A sentinel in the visual buffer distinguishes a pending snapshot from an applied one.
+            geometry.getAttribute('position').setX(0, -100);
+            const deadline = performance.now() + 5000;
+            do {
+              b.update();
+              if (geometry.getAttribute('position').getX(0) === 0) {
+                return Array.from(geometry.getAttribute('normal').array);
+              }
+              await new Promise<void>(resolve => setTimeout(resolve, 5));
+            } while (performance.now() < deadline);
+            throw new Error('Binding did not apply the snapshot');
+          } finally {
+            b.dispose();
+            geometry.dispose();
+            material.dispose();
+          }
+        };
+        return { cpu: await sample(cpu), webgl: await sample(gpu) };
+      } finally {
+        renderer.dispose();
+        cpu.dispose();
+        gpu.dispose();
+      }
+    });
+    expect(result.webgl[1]).toBeCloseTo(1 / Math.sqrt(5), 6);
+    expect(result.webgl[2]).toBeCloseTo(2 / Math.sqrt(5), 6);
+    expect(result.cpu).toHaveLength(result.webgl.length);
+    for (let i = 0; i < result.cpu.length; i++) expect(result.cpu[i]).toBeCloseTo(result.webgl[i], 6);
+  });
+
   test('verifies Three.js WebGPURenderer (webgpu-direct), Three.js WebGLRenderer (webgl-async-ring), and lifecycle', async ({
     page,
   }) => {
