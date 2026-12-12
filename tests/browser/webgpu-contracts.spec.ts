@@ -79,6 +79,31 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(result.totalMass).toBeCloseTo(0.5, 6);
   });
 
+  test('WebGPU collider removal ignores a foreign handle matching a local trimesh id', async ({ page }) => {
+    const counts = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const local = await Nedo.createWorld({ backend: 'webgpu' });
+      const foreign = await Nedo.createWorld({ backend: 'cpu-ref' });
+      try {
+        const trimesh = local.addCollider({
+          type: 'trimesh', positions: new Float32Array([0, 0, 0, 0, 0, 1, 1, 0, 0]),
+          indices: new Uint32Array([0, 1, 2]),
+        });
+        const plane = foreign.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+        const sameId = trimesh.id === plane.id;
+        local.removeCollider(plane);
+        const afterForeign = local.getStats().colliderCount;
+        local.removeCollider(trimesh);
+        const afterLocal = local.getStats().colliderCount;
+        return { sameId, afterForeign, afterLocal, foreign: foreign.getStats().colliderCount };
+      } finally {
+        local.dispose();
+        foreign.dispose();
+      }
+    });
+    expect(counts).toEqual({ sameId: true, afterForeign: 1, afterLocal: 0, foreign: 1 });
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {

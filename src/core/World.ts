@@ -498,6 +498,7 @@ export class NedoWorld implements World {
   private bodies: InternalBodyRecord[] = [];
   private bodyHandleMap = new WeakMap<DeformableBody, InternalBodyRecord>();
   private analyticColliders: InternalAnalyticCollider[] = [];
+  private readonly colliderHandleIds = new WeakMap<Collider, number>();
   private triMeshColliders = new Map<number, GpuTriMeshColliderResource>();
   private springs: InternalSpring[] = [];
   private springHandleMap = new WeakMap<SpringHandle, InternalSpring>();
@@ -3597,7 +3598,7 @@ export class NedoWorld implements World {
       this.wakeAll();
       const triIndices = new Uint32Array(desc.indices);
       const world = this;
-      return {
+      const handle: Collider = {
         id,
         type: 'trimesh',
         label: desc.label,
@@ -3630,6 +3631,8 @@ export class NedoWorld implements World {
           world.wakeAll();
         },
       };
+      this.colliderHandleIds.set(handle, id);
+      return handle;
     }
 
     let col: InternalAnalyticCollider;
@@ -3706,7 +3709,7 @@ export class NedoWorld implements World {
     this.wakeAll();
 
     const world = this;
-    return {
+    const handle: Collider = {
       id,
       type: col.type,
       label: col.label,
@@ -3794,18 +3797,23 @@ export class NedoWorld implements World {
         world.wakeAll();
       },
     };
+    this.colliderHandleIds.set(handle, id);
+    return handle;
   }
 
   removeCollider(collider: Collider): void {
     this.assertNotDisposed();
-    if (this.triMeshColliders.has(collider.id)) {
-      this.gpu?.removeTriMeshCollider(collider.id);
-      this.triMeshColliders.delete(collider.id);
-      this.tmInterpScratch.delete(collider.id);
+    const id = this.colliderHandleIds.get(collider);
+    if (id === undefined) return;
+    this.colliderHandleIds.delete(collider);
+    if (this.triMeshColliders.has(id)) {
+      this.gpu?.removeTriMeshCollider(id);
+      this.triMeshColliders.delete(id);
+      this.tmInterpScratch.delete(id);
       this.wakeAll();
       return;
     }
-    this.analyticColliders = this.analyticColliders.filter((c) => c.id !== collider.id);
+    this.analyticColliders = this.analyticColliders.filter((c) => c.id !== id);
     this.collidersDirty = true;
     this.wakeAll();
   }

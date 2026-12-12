@@ -240,6 +240,25 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     }
   });
 
+  it('does not remove a local collider when another world passes a handle with the same id', async () => {
+    const local = await createWorld({ backend: 'cpu-ref' });
+    const foreign = await createWorld({ backend: 'cpu-ref' });
+    try {
+      const floor = local.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0 });
+      const other = foreign.addCollider({ type: 'sphere', center: [0, 1, 0], radius: 0.1 });
+      expect(other.id).toBe(floor.id);
+      local.removeCollider(other);
+      expect(local.getStats().colliderCount).toBe(1);
+      expect(foreign.getStats().colliderCount).toBe(1);
+      local.removeCollider(floor);
+      local.removeCollider(floor); // Own removal is still idempotent.
+      expect(local.getStats().colliderCount).toBe(0);
+    } finally {
+      local.dispose();
+      foreign.dispose();
+    }
+  });
+
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0
