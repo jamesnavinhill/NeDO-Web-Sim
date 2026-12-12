@@ -528,7 +528,7 @@ function animate(dt: number) {
   - `createClothGrid({ width, height, segmentsX, segmentsY, position })`
   - `createTetBox({ size, cells })` (Kuhn-split 6-tet/cell positive-volume generator)
   - `createTetSphere({ radius, resolution })` (valid positive-volume tetrahedral sphere)
-  - `validateClothMesh(positions, indices)` & `validateTetMesh(positions, tets)` returning structured diagnostics (`degenerateIndices`, `invertedTets`, `nonManifoldEdges`, `unreferencedVertices`).
+  - `validateClothMesh(positions, indices)` and `validateTetMesh(positions, tets)` return structured issues with their element indices. Cloth topology rejects duplicate faces by vertex set before mass and hinge construction, independent of winding; distinct faces may still share an edge.
   - `weldSurfaceMesh(positions, indices, tolerance)` returning `{ simPositions, simTriangles, renderToSim }`. The grid is a lookup only; welds use Euclidean distance to a retained vertex.
   - `computeBarycentricEmbedding(surfacePositions, tetPositions, tets)` for binding arbitrary high-res visual meshes to coarse tet cages!
 - **Named Physical Presets**: `ClothPresets` (`silk`, `cotton`, `denim`, `canvas`) and `SoftBodyPresets` (`jelly`, `rubber`, `foam`, `firmGel`).

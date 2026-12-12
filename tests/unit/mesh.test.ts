@@ -22,6 +22,26 @@ import { validateClothMesh, validateTetMesh } from '../../src/core/mesh/validate
 import { MeshValidationError } from '../../src/core/types.ts';
 
 describe('Mesh primitives, validation, topology, filters, welding, and embedding', () => {
+  it('rejects repeated cloth faces regardless of winding but accepts distinct adjacent faces', () => {
+    const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const one = new Uint32Array([0, 1, 2]);
+    expect(validateClothMesh(positions, one).valid).toBe(true);
+    expect(buildClothTopology(positions, one).faceArea[0]).toBe(0.5);
+
+    for (const duplicate of [new Uint32Array([0, 1, 2, 1, 2, 0]), new Uint16Array([0, 1, 2, 2, 1, 0])]) {
+      const report = validateClothMesh(positions, duplicate);
+      expect(report.valid).toBe(false);
+      expect(report.issues).toContainEqual(expect.objectContaining({
+        kind: 'duplicate_triangle', elementIndex: 1, message: expect.stringContaining('Triangle 0'),
+      }));
+      expect(() => buildClothTopology(positions, duplicate)).toThrow(MeshValidationError);
+    }
+
+    const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+    expect(validateClothMesh(grid.positions, grid.triangles).valid).toBe(true);
+    expect(buildClothTopology(grid.positions, grid.triangles).numHinges).toBe(1);
+  });
+
   it('generates valid cloth grids, tet boxes, and tet spheres', () => {
     const cloth = createClothGrid({ width: 1.0, height: 1.0, segmentsX: 6, segmentsY: 6 });
     expect(validateClothMesh(cloth.positions, cloth.triangles).valid).toBe(true);
