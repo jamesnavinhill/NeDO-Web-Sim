@@ -678,7 +678,7 @@ nedo-web-sim/
 ### Phase 4 — Performance Optimization, `shader-f16`, Benchmarks & Release Hardening
 **Goal:** Verified real-time performance, optional `f16` fast path, optional triangle-mesh BVH collider, and publication-ready docs.
 - Add optional `precision: 'f16'` GNN shaders (verified against FP32 trajectory drift tolerances) and profile/optimize WGSL workgroup sizes, memory coalescing, and dispatch counts.
-- Implement GPU Flat-BVH Triangle Mesh Collider (`type: 'trimesh'`, `bvhBuilder.ts` + `bvhTrimesh.wgsl`) and analytic `cylinder` collider.
+- Implement GPU Flat-BVH Triangle Mesh Collider (`type: 'trimesh'`, `bvhBuilder.ts` + `bvhTrimesh.wgsl`) and analytic `cylinder` collider. The builder checks position and index packing, finite coordinates, and index ranges before creation or a refit uploads new geometry.
 - Run comprehensive benchmark suite (`npm run bench`) on Apple M5 macOS (Chrome WebGPU) reporting: simulation ms/substep, full rendered frame p50/p95 FPS, real-time factor, and WebGL readback latency across cloth, soft-body, rigid, and coupled workloads. Report untested platforms (Windows/NVIDIA, Linux/Vulkan, Safari, Firefox, mobile) explicitly as untested.
 - Write production `README.md`, `NOTICE`, API docs, and agent-friendly quick-start recipes.
 

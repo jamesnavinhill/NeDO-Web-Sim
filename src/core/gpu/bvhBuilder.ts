@@ -11,6 +11,8 @@
  *   - Leaf node:     `rightOrNegCount = 0x80000000 | triCount` (bit 31 = 1)
  */
 
+import { ConfigValidationError } from '../types.ts';
+
 export interface FlatBvhData {
   /** Interleaved node array: 8 floats per node (2 vec4s). */
   readonly nodes: Float32Array;
@@ -29,6 +31,12 @@ export function buildFlatBvh(
   positions: Float32Array,
   indices: Uint32Array | Uint16Array,
 ): FlatBvhData {
+  if (positions.length === 0 || positions.length % 3 !== 0) {
+    throw new ConfigValidationError(`TriMesh positions length (${positions.length}) must be a positive multiple of 3.`);
+  }
+  if (indices.length === 0 || indices.length % 3 !== 0) {
+    throw new ConfigValidationError(`TriMesh indices length (${indices.length}) must be a positive multiple of 3.`);
+  }
   const vertCount = positions.length / 3;
   const triCount = indices.length / 3;
 
@@ -42,6 +50,11 @@ export function buildFlatBvh(
     const i0 = indices[t * 3];
     const i1 = indices[t * 3 + 1];
     const i2 = indices[t * 3 + 2];
+    if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) {
+      throw new ConfigValidationError(
+        `TriMesh triangle ${t} references a vertex outside [0, ${vertCount}): [${i0}, ${i1}, ${i2}].`,
+      );
+    }
 
     const x0 = positions[i0 * 3], y0 = positions[i0 * 3 + 1], z0 = positions[i0 * 3 + 2];
     const x1 = positions[i1 * 3], y1 = positions[i1 * 3 + 1], z1 = positions[i1 * 3 + 2];
@@ -81,9 +94,13 @@ export function buildFlatBvh(
 
   const vertPosNorm = new Float32Array(vertCount * 8);
   for (let v = 0; v < vertCount; v++) {
-    vertPosNorm[v * 8] = positions[v * 3];
-    vertPosNorm[v * 8 + 1] = positions[v * 3 + 1];
-    vertPosNorm[v * 8 + 2] = positions[v * 3 + 2];
+    const x = positions[v * 3], y = positions[v * 3 + 1], z = positions[v * 3 + 2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      throw new ConfigValidationError(`TriMesh vertex ${v} must have finite coordinates (got [${x}, ${y}, ${z}]).`);
+    }
+    vertPosNorm[v * 8] = x;
+    vertPosNorm[v * 8 + 1] = y;
+    vertPosNorm[v * 8 + 2] = z;
     vertPosNorm[v * 8 + 3] = 0;
     const nx = vNorms[v * 3], ny = vNorms[v * 3 + 1], nz = vNorms[v * 3 + 2];
     const nl = Math.hypot(nx, ny, nz);
