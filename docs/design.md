@@ -413,6 +413,7 @@ export interface World {
 
   removeBody(body: DeformableBody): void;
   removeRigidBody(body: RigidBody): void;
+  // Only a handle returned by this world can remove its collider.
   removeCollider(collider: Collider): void;
 
   /** Advances physics using fixed-step accumulator. Submits 1 GPU command buffer. Returns substeps run. */
