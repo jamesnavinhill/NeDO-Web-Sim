@@ -104,6 +104,56 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(counts).toEqual({ sameId: true, afterForeign: 1, afterLocal: 0, foreign: 1 });
   });
 
+  test('a pending position read does not rewind the pose used to create an attachment after reset', async ({ page }) => {
+    const samples = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({
+        backend: 'webgpu', rigid: true, gravity: [0, 0, 0],
+        solverIterations: 2, contact: { dat: false, selfContact: false },
+      });
+      try {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        const anchor = world.addRigidBody({ position: [1, 1, 0], kinematic: true });
+        const moved = grid.positions.map((v, i) => v + (i % 3 === 0 ? 1 : 0));
+        const old = cloth.readPositions();
+        cloth.reset(moved);
+        const oldX = (await old)[0];
+        world.addAttachment({ body: anchor, deformable: cloth, vertexIndex: 0 });
+        world.step(3);
+        return { oldX, initial: grid.positions[0], expected: moved[0], actual: (await cloth.readPositions())[0] };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(samples.oldX).toBe(samples.initial);
+    expect(samples.actual).toBeCloseTo(samples.expected, 4);
+  });
+
+  test('a pending velocity read does not replace reset velocities during a topology rebuild', async ({ page }) => {
+    const samples = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu', gravity: [0, 0, 0] });
+      try {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        const pending = cloth.readVelocities();
+        const distant = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1, center: [4, 0.5, 0] });
+        world.addCloth({ positions: distant.positions, triangles: distant.triangles });
+        const next = new Float32Array(grid.positions.length);
+        for (let i = 0; i < next.length; i += 3) next[i] = 0.25;
+        cloth.reset(grid.positions, next);
+        const old = await pending;
+        const actual = await cloth.readVelocities();
+        return { old: Array.from(old), next: Array.from(next), actual: Array.from(actual) };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(samples.old.every(v => v === 0)).toBe(true);
+    expect(samples.actual).toEqual(samples.next);
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {

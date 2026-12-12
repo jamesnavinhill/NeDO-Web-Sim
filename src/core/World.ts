@@ -2396,11 +2396,15 @@ export class NedoWorld implements World {
         }
         world.ensureTopologyBuilt();
         if (world.gpu) {
+          const epoch = rec.stateEpoch;
           const usePosMass = !world.isBodyRenderExportActive(rec) || world.renderExportStale || rec.flagsDirty;
           const res = usePosMass
             ? await world.gpu.readBodyPositionsFromPosMass(rec.vertOffset, rec.vertexCount, out)
             : await world.gpu.readBodyPositions(rec.vertOffset, rec.vertexCount, out);
-          rec.positions.set(res.subarray(0, rec.vertexCount * 3));
+          // Return the submitted snapshot, but do not mirror it over a later reset.
+          if (!rec.disposed && !world._isDisposed && rec.stateEpoch === epoch) {
+            rec.positions.set(res.subarray(0, rec.vertexCount * 3));
+          }
           return res;
         }
         const dst = out && out.length >= rec.vertexCount * 3 ? out : new Float32Array(rec.vertexCount * 3);
@@ -2418,9 +2422,12 @@ export class NedoWorld implements World {
         }
         world.ensureTopologyBuilt();
         if (world.gpu) {
+          const epoch = rec.stateEpoch;
           world.flushPendingPatchesImmediate();
           const res = await world.gpu.readBodyVelocities(rec.vertOffset, rec.vertexCount, out);
-          rec.velocities.set(res.subarray(0, rec.vertexCount * 3));
+          if (!rec.disposed && !world._isDisposed && rec.stateEpoch === epoch) {
+            rec.velocities.set(res.subarray(0, rec.vertexCount * 3));
+          }
           return res;
         }
         const dst = out && out.length >= rec.vertexCount * 3 ? out : new Float32Array(rec.vertexCount * 3);
