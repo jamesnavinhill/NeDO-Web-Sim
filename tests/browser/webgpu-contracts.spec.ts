@@ -154,6 +154,34 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(samples.actual).toEqual(samples.next);
   });
 
+  test('trimesh creation and refits reject invalid geometry before replacing live resources', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu' });
+      try {
+        const vertices = new Float32Array([0, 0, 0, 0, 0, 1, 1, 0, 0]);
+        const rejected = (call: () => void) => {
+          try { call(); return false; }
+          catch (error) { return error instanceof Nedo.ConfigValidationError; }
+        };
+        const badAdd = rejected(() => {
+          world.addCollider({ type: 'trimesh', positions: vertices, indices: new Uint32Array([0, 1, 3]) });
+        });
+        const afterBadAdd = world.getStats().colliderCount;
+        const collider = world.addCollider({ type: 'trimesh', positions: vertices, indices: new Uint32Array([0, 1, 2]) });
+        const badRefit = rejected(() => { collider.updateMeshPositions!(vertices.subarray(0, 6)); });
+        const nan = vertices.slice();
+        nan[8] = NaN;
+        const nanRefit = rejected(() => { collider.updateMeshPositions!(nan); });
+        collider.updateMeshPositions!(vertices);
+        return { badAdd, afterBadAdd, badRefit, nanRefit, finalCount: world.getStats().colliderCount };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(result).toEqual({ badAdd: true, afterBadAdd: 0, badRefit: true, nanRefit: true, finalCount: 1 });
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {

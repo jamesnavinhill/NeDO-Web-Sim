@@ -922,7 +922,10 @@ export interface Collider {
    * engine sets `prev = current` with zero swept push or phantom sliding velocity.
    */
   setTransform(position: Vec3Tuple, rotation?: QuatTuple, options?: KinematicTransformOptions): void;
-  /** For `trimesh` colliders: uploads deformed vertex positions and triggers GPU BVH refit. */
+  /**
+   * For `trimesh` colliders: uploads packed, finite xyz positions for the existing triangle indices.
+   * Invalid inputs throw `ConfigValidationError` without replacing the live BVH.
+   */
   updateMeshPositions?(positions: Float32Array): void;
   setFriction(friction: number): void;
   setEnabled(enabled: boolean): void;
