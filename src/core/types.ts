@@ -935,13 +935,14 @@ export interface BodyReadbackStreamOptions {
 
 export interface BodyReadbackStream {
   /**
-   * Schedule a non-blocking GPU-to-staging copy (no-op if a readback is already in flight).
+   * Schedule a non-blocking GPU-to-staging copy (no-op if already in flight),
+   * or synchronously capture the requested fields on CPU-ref.
    * When an external `encoder` is passed, copies are encoded into `encoder` and `mapAsync()` is deferred
    * via microtask — submit `encoder` synchronously in the same turn before microtasks flush.
    */
   scheduleReadback(encoder?: GPUCommandEncoder): boolean;
   /**
-   * Synchronously copy the latest completed GPU snapshot into caller-provided typed arrays (zero allocation).
+   * Synchronously copy the latest completed snapshot into caller-provided typed arrays (zero allocation).
    * Returns true if a newer snapshot was written since the previous call.
    */
   consumeLatest(
@@ -1014,7 +1015,7 @@ export interface DeformableBody {
   readPositions(out?: Float32Array): Promise<Float32Array>;
   /** Async CPU snapshot of vertex velocities (m/s, reuses persistent staging buffer). */
   readVelocities(out?: Float32Array): Promise<Float32Array>;
-  /** Creates a non-blocking triple-buffered MAP_READ stream for zero-stall CPU gameplay coupling. */
+  /** Creates a non-blocking GPU readback stream or a synchronous CPU-ref snapshot stream. */
   createReadbackStream(options?: BodyReadbackStreamOptions): BodyReadbackStream;
 
   /**

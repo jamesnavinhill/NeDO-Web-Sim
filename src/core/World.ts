@@ -75,6 +75,7 @@ import {
   type ClothTopologyData,
   type TetTopologyData,
 } from './mesh/topology.ts';
+import { writeSmoothVertexNormals } from './mesh/normals.ts';
 import { buildContactExclusionFilters, type StitchFilterEntry } from './mesh/filters.ts';
 import { validateClothMaterial, validateSoftBodyMaterial } from './mesh/validate.ts';
 import {
@@ -2520,6 +2521,10 @@ export class NedoWorld implements World {
               } else {
                 latestPos.set(rec.positions);
                 if (latestVel) latestVel.set(rec.velocities);
+              }
+              if (latestNorm) {
+                const faces = rec.clothTopo?.faces ?? rec.tetTopo!.surfaceFaces;
+                writeSmoothVertexNormals(latestPos, faces, latestNorm);
               }
               completedSeq = ++submittedSeq;
               return true;

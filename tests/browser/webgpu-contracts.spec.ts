@@ -6,6 +6,53 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
   });
 
+  test('readback stream normals match across CPU and WebGPU for cloth and tet surfaces', async ({ page }) => {
+    const samples = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const cpu = await Nedo.createWorld({ backend: 'cpu-ref' });
+      const gpu = await Nedo.createWorld({ backend: 'webgpu' });
+      const gpuErrors: string[] = [];
+      gpu.device!.onuncapturederror = (event) => gpuErrors.push(event.error.message);
+      try {
+        const sample = async (world: typeof cpu) => {
+          const positions = new Float32Array([0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0.5]);
+          const cloth = world.addCloth({ positions, triangles: new Uint32Array([0, 1, 2, 1, 0, 3]) });
+          const tetrahedra = new Uint32Array([0, 1, 2, 3]);
+          const soft = world.addSoftBody({ positions, tetrahedra });
+          const out: number[][] = [];
+          for (const body of [cloth, soft]) {
+            const stream = body.createReadbackStream({ includeNormals: true });
+            try {
+              if (!stream.scheduleReadback()) throw new Error('Normal snapshot was not scheduled');
+              const deadline = performance.now() + 5000;
+              while (stream.inFlight && performance.now() < deadline) {
+                await new Promise<void>(resolve => setTimeout(resolve, 5));
+              }
+              const normals = new Float32Array(positions.length);
+              if (!stream.consumeLatest(new Float32Array(positions.length), undefined, normals)) {
+                throw new Error('Normal snapshot was not completed');
+              }
+              out.push(Array.from(normals));
+            } finally {
+              stream.dispose();
+            }
+          }
+          return out;
+        };
+        return { cpu: await sample(cpu), gpu: await sample(gpu), gpuErrors };
+      } finally {
+        cpu.dispose();
+        gpu.dispose();
+      }
+    });
+    expect(samples.gpuErrors).toEqual([]);
+    for (let b = 0; b < samples.cpu.length; b++) {
+      for (let i = 0; i < samples.cpu[b].length; i++) {
+        expect(samples.cpu[b][i]).toBeCloseTo(samples.gpu[b][i], 6);
+      }
+    }
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {

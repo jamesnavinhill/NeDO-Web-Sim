@@ -116,6 +116,53 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     }
   });
 
+  it('streams current smooth normals for CPU cloth and tet surfaces', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', gravity: [0, 0, 0] });
+    try {
+      // Two non-coplanar triangles with unequal areas meet at vertex 0.
+      // Their area-weighted normals at that vertex sum to [0, 1, 2].
+      const positions = new Float32Array([0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0.5]);
+      const cloth = world.addCloth({
+        positions, triangles: new Uint32Array([0, 1, 2, 1, 0, 3]),
+      });
+      const tetrahedra = new Uint32Array([0, 1, 2, 3]);
+      const soft = world.addSoftBody({ positions, tetrahedra });
+      const clothStream = cloth.createReadbackStream({ includeNormals: true, includeVelocities: true });
+      const softStream = soft.createReadbackStream({ includeNormals: true });
+      const posOut = new Float32Array(positions.length);
+      const velOut = new Float32Array(positions.length);
+      const normOut = new Float32Array(positions.length);
+
+      expect(clothStream.scheduleReadback()).toBe(true);
+      expect(clothStream.consumeLatest(posOut, velOut, normOut)).toBe(true);
+      expect(posOut).toEqual(positions);
+      expect(velOut.every(v => v === 0)).toBe(true);
+      expect(normOut[0]).toBe(0);
+      expect(normOut[1]).toBeCloseTo(1 / Math.sqrt(5), 6);
+      expect(normOut[2]).toBeCloseTo(2 / Math.sqrt(5), 6);
+      expect(clothStream.consumeLatest(posOut, velOut, normOut)).toBe(false);
+
+      // Rotate the cloth 90° about X using reset; the live normal must rotate too.
+      const rotated = positions.map((v, i) => i % 3 === 1 ? -positions[i + 1] : i % 3 === 2 ? positions[i - 1] : v);
+      cloth.reset(rotated);
+      expect(clothStream.scheduleReadback()).toBe(true);
+      expect(clothStream.consumeLatest(posOut, velOut, normOut)).toBe(true);
+      expect(posOut).toEqual(rotated);
+      expect(normOut[1]).toBeCloseTo(-2 / Math.sqrt(5), 6);
+      expect(normOut[2]).toBeCloseTo(1 / Math.sqrt(5), 6);
+
+      expect(softStream.scheduleReadback()).toBe(true);
+      expect(softStream.consumeLatest(posOut, undefined, normOut)).toBe(true);
+      const expected = [-0.5, -1, -2];
+      const length = Math.hypot(...expected);
+      for (let c = 0; c < 3; c++) expect(normOut[c]).toBeCloseTo(expected[c] / length, 6);
+      clothStream.dispose();
+      softStream.dispose();
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0
