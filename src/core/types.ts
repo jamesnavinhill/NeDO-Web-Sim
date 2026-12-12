@@ -61,6 +61,7 @@ export interface MeshValidationIssue {
     | 'non_finite'
     | 'index_out_of_bounds'
     | 'degenerate_triangle'
+    | 'duplicate_triangle'
     | 'non_manifold_edge'
     | 'inverted_tetrahedron'
     | 'degenerate_tetrahedron'

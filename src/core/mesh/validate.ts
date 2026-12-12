@@ -73,7 +73,7 @@ export function validateSoftBodyMaterial(mat: SoftBodyMaterial): void {
 }
 
 /**
- * Validate a cloth triangle mesh (finite positions, valid indices, positive rest areas, manifold edges <= 2 faces).
+ * Validate a cloth mesh (finite positions, valid indices, positive rest areas, unique faces, manifold edges).
  */
 export function validateClothMesh(
   positions: Float32Array,
@@ -110,6 +110,7 @@ export function validateClothMesh(
   }
 
   const edgeCounts = new Map<number, number>();
+  const firstFaceByVertexSet = new Map<string, number>();
   const used = new Uint8Array(numVerts);
 
   for (let f = 0; f < numTris; f++) {
@@ -133,6 +134,22 @@ export function validateClothMesh(
       });
       continue;
     }
+
+    // A repeated face is not a second physical surface, even with reverse winding.
+    const lo = Math.min(i0, i1, i2);
+    const hi = Math.max(i0, i1, i2);
+    const key = `${lo},${i0 + i1 + i2 - lo - hi},${hi}`;
+    const first = firstFaceByVertexSet.get(key);
+    if (first !== undefined) {
+      issues.push({
+        kind: 'duplicate_triangle',
+        elementIndex: f,
+        message: `Triangle ${first} is repeated at index ${f}. Remove the duplicate face.`,
+      });
+      if (issues.length >= 64) break;
+      continue;
+    }
+    firstFaceByVertexSet.set(key, f);
 
     used[i0] = 1;
     used[i1] = 1;

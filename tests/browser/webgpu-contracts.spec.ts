@@ -53,6 +53,32 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     }
   });
 
+  test('rejects duplicate cloth faces without adding a body to a WebGPU world', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu' });
+      try {
+        const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+        let duplicateIndex: number | undefined;
+        try {
+          world.addCloth({ positions, triangles: new Uint32Array([0, 1, 2, 1, 2, 0]) });
+        } catch (error) {
+          if (!(error instanceof Nedo.MeshValidationError)) throw error;
+          duplicateIndex = error.issues.find(i => i.kind === 'duplicate_triangle')?.elementIndex;
+        }
+        const afterInvalidCount = world.getStats().bodyCount;
+        world.addCloth({ positions, triangles: new Uint32Array([0, 1, 2]), material: { density: 1 } });
+        const [valid] = await world.readTelemetry();
+        return { duplicateIndex, afterInvalidCount, totalMass: valid.totalMass };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(result.duplicateIndex).toBe(1);
+    expect(result.afterInvalidCount).toBe(0);
+    expect(result.totalMass).toBeCloseTo(0.5, 6);
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {
