@@ -290,6 +290,25 @@ describe('World public API lifecycle & CPU reference simulation', () => {
     }
   });
 
+  it('does not queue simulation time while an empty world waits for its first body', async () => {
+    const fixedDt = 1 / 120;
+    const world = await createWorld({ backend: 'cpu-ref', fixedDt, maxSubsteps: 2, overloadPolicy: 'slowdown' });
+    try {
+      const idleSteps = world.advance(0.1);
+      expect(world.stepCount).toBe(0);
+      expect(world.simTime).toBe(0);
+      const grid = createClothGrid({ segmentsX: 1, segmentsY: 1 });
+      world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+      const firstHalf = world.advance(fixedDt / 2);
+      const secondHalf = world.advance(fixedDt / 2);
+      expect({ idleSteps, firstHalf, secondHalf, total: world.stepCount }).toEqual({
+        idleSteps: 0, firstHalf: 0, secondHalf: 1, total: 1,
+      });
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('detects strict triangle-triangle intersection correctly in testing helper', () => {
     const pos = new Float32Array([
       // Triangle 0 in XZ plane at y = 0

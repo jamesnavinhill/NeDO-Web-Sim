@@ -904,6 +904,11 @@ export class NedoWorld implements World {
   /** @internal Advance fixed-step accumulator without stepping yet (used by batched ThreeSyncGroup). */
   _consumeFrameSubsteps(frameDt: number): number {
     this.assertNotDisposed();
+    // Empty worlds cannot execute substeps. Do not count this time toward a later spawn.
+    if (this.bodies.length === 0 && this.rigidBodies.length === 0) {
+      this._lastSubstepCount = 0;
+      return 0;
+    }
     if (!(frameDt > 0) || !Number.isFinite(frameDt)) return 0;
     const clampedDt = Math.min(frameDt, 0.1);
     this._accumulator += clampedDt;
