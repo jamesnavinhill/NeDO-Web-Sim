@@ -74,6 +74,23 @@ describe('World CPU-ref NeDORigid + Articulations + Two-Way Coupling', () => {
     world.dispose();
   });
 
+  it('spins a small dynamic sphere when torque is applied', async () => {
+    const fixedDt = 1 / 240;
+    const world = await createWorld({ backend: 'cpu-ref', fixedDt, gravity: [0, 0, 0], rigid: true });
+    try {
+      const radius = 0.01;
+      const mass = 0.01;
+      const body = world.addRigidBody({ mass, shapes: [{ type: 'sphere', radius }] });
+      const inertia = 0.4 * mass * radius ** 2;
+      const torque = inertia / fixedDt; // 1 rad/s after one substep.
+      body.applyTorque([0, torque, 0]);
+      world.step(1);
+      expect(body.getAngularVelocity()[1]).toBeCloseTo(1, 3);
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('lands a dynamic rigid box onto a static ground plane without tunneling', async () => {
     const world = await createWorld({
       backend: 'cpu-ref',
