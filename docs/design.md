@@ -328,7 +328,7 @@ Our audit of `three@0.187.0` revealed:
   - **Cloth**: Automatically builds a `renderToSimVertex: Uint32Array` map when a visual Three.js geometry has UV seams or split hard edges (welding coincident vertices for the simulation mesh while preserving UVs/tangents on the visual mesh!).
   - **Volumetric Soft Body**: Supports **two** visual binding modes:
     1. *Boundary surface mode*: extracts outward boundary triangles of the tet mesh directly.
-    2. *Barycentric embedding mode* (`bindEmbeddedMesh`): precomputes `(tetId, w0, w1, w2, w3)` for every vertex of an arbitrary high-res GLB/Three.js surface mesh relative to a coarser tetrahedral simulation cage (even clamping exterior vertices to the nearest tet!), then evaluates $x^{\text{render}}_k = \sum_{c=0}^3 w_c x^{\text{sim}}_{\text{tet}[c]}$ directly on the GPU every frame!
+    2. *Barycentric embedding mode* (`bindEmbeddedMesh`): precomputes `(tetId, w0, w1, w2, w3)` for every vertex of an arbitrary high-res GLB/Three.js surface mesh relative to a coarser tetrahedral simulation cage (binding exterior vertices to the nearest tet by surface distance while extrapolating their original rest positions), then evaluates $x^{\text{render}}_k = \sum_{c=0}^3 w_c x^{\text{sim}}_{\text{tet}[c]}$ directly on the GPU every frame!
 
 ### 5.3 WebGL Async Ring-Buffer Synchronization
 
