@@ -3846,8 +3846,8 @@ export class NedoWorld implements World {
       const pairs: Array<{ v: number; w: number }> = [];
       for (let i = 0; i < n; i++) {
         const v = desc.vertices[i];
-        if (v < 0 || v >= rec.vertexCount) {
-          throw new ConfigValidationError(`Spring vertex ${v} out of bounds [0, ${rec.vertexCount}).`);
+        if (!Number.isInteger(v) || v < 0 || v >= rec.vertexCount) {
+          throw new ConfigValidationError(`Spring vertices[${i}] (${v}) must be an integer in [0, ${rec.vertexCount}).`);
         }
         const rawW = desc.weights ? desc.weights[i] : 1 / n;
         if (!Number.isFinite(rawW) || rawW < 0) {
@@ -3870,8 +3870,8 @@ export class NedoWorld implements World {
       }
     } else if (desc.vertexIndex !== undefined) {
       const v0 = desc.vertexIndex;
-      if (v0 < 0 || v0 >= rec.vertexCount) {
-        throw new ConfigValidationError(`Spring vertexIndex ${v0} out of bounds.`);
+      if (!Number.isInteger(v0) || v0 < 0 || v0 >= rec.vertexCount) {
+        throw new ConfigValidationError(`Spring vertexIndex ${v0} must be an integer in [0, ${rec.vertexCount}).`);
       }
       if (desc.radius && desc.radius > 0) {
         const r2 = desc.radius * desc.radius;

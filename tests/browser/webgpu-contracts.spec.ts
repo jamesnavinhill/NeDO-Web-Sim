@@ -182,6 +182,31 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(result).toEqual({ badAdd: true, afterBadAdd: 0, badRefit: true, nanRefit: true, finalCount: 1 });
   });
 
+  test('a malformed grab cannot create a WebGPU spring on a neighboring vertex', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu', gravity: [0, 0, 0], solverIterations: 2 });
+      try {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        const before = (await cloth.readPositions())[3];
+        let rejected = false;
+        try { cloth.grab(1.5, [3, 0.5, -0.5], 1000); }
+        catch (error) { rejected = error instanceof Nedo.ConfigValidationError; }
+        world.step(3);
+        const afterInvalid = (await cloth.readPositions())[3];
+        cloth.grab(1, [3, 0.5, -0.5], 1000);
+        world.step(3);
+        return { before, afterInvalid, afterValid: (await cloth.readPositions())[3], rejected };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(Math.abs(result.afterInvalid - result.before)).toBeLessThan(0.002);
+    expect(result.rejected).toBe(true);
+    expect(result.afterValid).toBeGreaterThan(result.afterInvalid + 0.002);
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {
