@@ -83,6 +83,7 @@ export type RigidStageCopyFn = (
   byteLength?: number,
 ) => void;
 
+const RIGID_READBACK_FIELD_OFFSETS = [0, 4, 8, 11, 12, 16] as const;
 const RING_SLOTS = 3;
 
 interface RigidTopologyResources {
@@ -141,6 +142,10 @@ interface RigidTopologyResources {
   ringSimTime: Float64Array;
   ringCopySlot: number;
   latestStates: Float32Array; // [B * 16]: pos(4), quat(4), linVel(4), angVel(4)
+  cacheOrder: number;
+  lastWriteOrder: number;
+  lastAppliedReadOrder: number;
+  fieldWriteOrder: Float64Array; // [B * 5]: pos, quat, linVel, adaptiveScale, angVel/damping
   latestSeq: number;
   latestStepCount: number;
   latestSimTime: number;
@@ -575,6 +580,10 @@ export class RigidGpuPipeline {
       ringSimTime: new Float64Array(RING_SLOTS),
       ringCopySlot: -1,
       latestStates: initReadback,
+      cacheOrder: 0,
+      lastWriteOrder: 0,
+      lastAppliedReadOrder: 0,
+      fieldWriteOrder: new Float64Array(B * 5),
       latestSeq: 0,
       latestStepCount: initialStepCount,
       latestSimTime: initialSimTime,
@@ -835,7 +844,12 @@ export class RigidGpuPipeline {
     const t = this.topo;
     if (!t || bodyIndex < 0 || bodyIndex >= t.numBodies) return;
     const base = bodyIndex * 16;
+    const field = bodyIndex * 5;
+    const writeOrder = ++t.cacheOrder;
+    t.lastWriteOrder = writeOrder;
+    t.fieldWriteOrder[field] = writeOrder;
     if (rot !== null) {
+      t.fieldWriteOrder[field + 1] = writeOrder;
       this.f32Tmp8[0] = pos[0];
       this.f32Tmp8[1] = pos[1];
       this.f32Tmp8[2] = pos[2];
@@ -883,7 +897,13 @@ export class RigidGpuPipeline {
     const t = this.topo;
     if (!t || bodyIndex < 0 || bodyIndex >= t.numBodies) return;
     const base = bodyIndex * 16;
+    const field = bodyIndex * 5;
+    const writeOrder = ++t.cacheOrder;
+    t.lastWriteOrder = writeOrder;
+    t.fieldWriteOrder[field + 2] = writeOrder;
+    if (angVel !== null) t.fieldWriteOrder[field + 4] = writeOrder;
     if (angVel !== null && adaptiveScale !== undefined && angDamping !== undefined) {
+      t.fieldWriteOrder[field + 3] = writeOrder;
       // Full 32-byte write (used by resetBody)
       this.f32Tmp8[0] = linVel[0];
       this.f32Tmp8[1] = linVel[1];
@@ -902,6 +922,7 @@ export class RigidGpuPipeline {
       t.latestStates[base + 12] = angVel[0];
       t.latestStates[base + 13] = angVel[1];
       t.latestStates[base + 14] = angVel[2];
+      t.latestStates[base + 15] = angDamping;
     } else {
       // Partial write: always write linVel (12 bytes at +0), preserving live GPU adaptiveScale (+12..16)
       this.f32Tmp4[0] = linVel[0];
@@ -1565,6 +1586,36 @@ export class RigidGpuPipeline {
     }
   }
 
+  private publishBodySnapshot(
+    topo: RigidTopologyResources,
+    data: Float32Array,
+    order: number,
+    stepCount?: number,
+    simTime?: number,
+  ): void {
+    if (this.disposed || topo !== this.topo || order <= topo.lastAppliedReadOrder) return;
+    if (order >= topo.lastWriteOrder) {
+      topo.latestStates.set(data);
+    } else {
+      // Only local writes newer than this queued copy win. Other fields and bodies
+      // still get refreshed even if a kinematic body is edited every frame.
+      const offsets = RIGID_READBACK_FIELD_OFFSETS;
+      for (let b = 0; b < topo.numBodies; b++) {
+        const base = b * 16;
+        for (let f = 0; f < 5; f++) {
+          if (topo.fieldWriteOrder[b * 5 + f] > order) continue;
+          for (let k = offsets[f]; k < offsets[f + 1]; k++) {
+            topo.latestStates[base + k] = data[base + k];
+          }
+        }
+      }
+    }
+    topo.lastAppliedReadOrder = order;
+    if (stepCount !== undefined) topo.latestStepCount = stepCount;
+    if (simTime !== undefined) topo.latestSimTime = simTime;
+    topo.latestSeq += 1;
+  }
+
   /** Call immediately after `device.queue.submit([cmd])` to trigger non-blocking async map. */
   scheduleRingMap(): void {
     const t = this.topo;
@@ -1576,6 +1627,7 @@ export class RigidGpuPipeline {
     const expectedTopo = t;
     const stampedStep = t.ringStepCount[slot];
     const stampedTime = t.ringSimTime[slot];
+    const order = ++t.cacheOrder;
     buf
       .mapAsync(GPUMapMode.READ)
       .then(() => {
@@ -1588,10 +1640,7 @@ export class RigidGpuPipeline {
           return;
         }
         const view = new Float32Array(buf.getMappedRange(), 0, expectedTopo.numBodies * 16);
-        expectedTopo.latestStates.set(view);
-        expectedTopo.latestStepCount = stampedStep;
-        expectedTopo.latestSimTime = stampedTime;
-        expectedTopo.latestSeq += 1;
+        this.publishBodySnapshot(expectedTopo, view, order, stampedStep, stampedTime);
         buf.unmap();
         expectedTopo.ringState[slot] = 0;
       })
@@ -1612,6 +1661,7 @@ export class RigidGpuPipeline {
       size: bytes,
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     });
+    const order = ++t.cacheOrder;
     const enc = this.device.createCommandEncoder({ label: 'rigid-read-now-enc' });
     enc.copyBufferToBuffer(t.bodyReadback, 0, staging, 0, t.numBodies * 64);
     this.device.queue.submit([enc.finish()]);
@@ -1620,10 +1670,7 @@ export class RigidGpuPipeline {
     out.set(new Float32Array(staging.getMappedRange(), 0, t.numBodies * 16));
     staging.unmap();
     staging.destroy();
-    t.latestStates.set(out);
-    if (stepCount !== undefined) t.latestStepCount = stepCount;
-    if (simTime !== undefined) t.latestSimTime = simTime;
-    t.latestSeq += 1;
+    this.publishBodySnapshot(t, out, order, stepCount, simTime);
     return out;
   }
 
