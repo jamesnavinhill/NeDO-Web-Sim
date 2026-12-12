@@ -15,6 +15,7 @@ import type {
   SoftBody,
   World,
 } from '../core/types.ts';
+import { assertIntegerSubstepCount } from '../core/stepCount.ts';
 import type { NedoWorld } from '../core/World.ts';
 import type { BarycentricEmbedding } from '../core/mesh/embedding.ts';
 import { buildTetTopology } from '../core/mesh/topology.ts';
@@ -132,7 +133,7 @@ export interface ThreeSyncGroup {
    */
   advanceAndSync(frameDt: number): number;
   /**
-   * Step the world by `substeps` AND synchronize all bindings inside ONE single
+   * Step the world by an integer `substeps` AND synchronize all bindings inside ONE single
    * `GPUCommandEncoder` + ONE `queue.submit()`.
    */
   stepAndSync(substeps?: number): void;
@@ -891,6 +892,7 @@ export function createThreeSyncGroup(options: ThreeSyncGroupOptions): ThreeSyncG
 
   const stepAndSync = (substeps = 1): void => {
     if (disposed || world.isDisposed) return;
+    assertIntegerSubstepCount(substeps);
     if (substeps <= 0) {
       sync();
       return;

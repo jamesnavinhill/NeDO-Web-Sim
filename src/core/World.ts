@@ -75,6 +75,7 @@ import {
   type ClothTopologyData,
   type TetTopologyData,
 } from './mesh/topology.ts';
+import { assertIntegerSubstepCount } from './stepCount.ts';
 import { writeSmoothVertexNormals } from './mesh/normals.ts';
 import { buildContactExclusionFilters, type StitchFilterEntry } from './mesh/filters.ts';
 import { validateClothMaterial, validateSoftBodyMaterial } from './mesh/validate.ts';
@@ -669,8 +670,8 @@ export class NedoWorld implements World {
     if (this.solverIterations < 1 || this.solverIterations > 100) {
       throw new ConfigValidationError(`solverIterations must be in [1, 100] (got ${this.solverIterations}).`);
     }
-    if (this.maxSubsteps < 1) {
-      throw new ConfigValidationError(`maxSubsteps must be >= 1 (got ${this.maxSubsteps}).`);
+    if (!Number.isSafeInteger(this.maxSubsteps) || this.maxSubsteps < 1) {
+      throw new ConfigValidationError(`maxSubsteps must be a positive safe integer (got ${this.maxSubsteps}).`);
     }
     const ct = this.contact;
     if (!Number.isFinite(ct.bodyContactRadius) || ct.bodyContactRadius <= 0) {
@@ -5981,6 +5982,7 @@ export class NedoWorld implements World {
   // ── Stepping API ────────────────────────────────────────────────────────
 
   encodeStep(encoder: GPUCommandEncoder, count = 1, options?: { exportRender?: boolean }): void {
+    assertIntegerSubstepCount(count);
     this.encodeStepInternal(encoder, count, options, null, false);
   }
 
@@ -6118,6 +6120,7 @@ export class NedoWorld implements World {
 
   step(count = 1): void {
     this.assertNotDisposed();
+    assertIntegerSubstepCount(count);
     if (count <= 0 || (this.bodies.length === 0 && this.rigidBodies.length === 0)) return;
 
     if (this.allGroupsSleeping()) {
