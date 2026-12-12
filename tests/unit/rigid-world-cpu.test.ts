@@ -96,6 +96,35 @@ describe('World CPU-ref NeDORigid + Articulations + Two-Way Coupling', () => {
     world.dispose();
   });
 
+  it('derives mass and center of mass from small rigid shapes instead of using shapeless defaults', async () => {
+    const world = await createWorld({ backend: 'cpu-ref', rigid: true, gravity: [0, 0, 0] });
+    try {
+      const r = 40e-6;
+      const density = 1200;
+      const ball = world.addRigidBody({
+        shapes: [{ type: 'sphere', radius: r, localPosition: [r, 0, 0] }], density,
+      });
+      const expectedMass = 4 * Math.PI / 3 * r ** 3 * density;
+      expect(ball.mass / expectedMass).toBeCloseTo(1, 10);
+      expect(ball.com).toEqual([r, 0, 0]);
+
+      const compound = world.addRigidBody({ mass: 2e-6, shapes: [
+        { type: 'sphere', radius: r, localPosition: [-r, 0, 0] },
+        { type: 'sphere', radius: r, localPosition: [3 * r, 0, 0] },
+      ] });
+      expect(compound.mass).toBe(2e-6);
+      expect(compound.com[0]).toBeCloseTo(r, 12);
+      const capsuleRadius = 0.3e-6;
+      const halfHeight = capsuleRadius;
+      const capsule = world.addRigidBody({ density, shapes: [{ type: 'capsule', radius: capsuleRadius, halfHeight }] });
+      const capsuleVolume = Math.PI * capsuleRadius ** 2 * (2 * halfHeight + 4 / 3 * capsuleRadius);
+      expect(capsule.mass / (density * capsuleVolume)).toBeCloseTo(1, 10);
+      expect(world.addRigidBody({}).mass).toBe(1);
+    } finally {
+      world.dispose();
+    }
+  });
+
   it('spins a small dynamic sphere when torque is applied', async () => {
     const fixedDt = 1 / 240;
     const world = await createWorld({ backend: 'cpu-ref', fixedDt, gravity: [0, 0, 0], rigid: true });
