@@ -1000,7 +1000,10 @@ export interface DeformableBody {
   applyForce(force: Vec3Tuple, vertexIndex?: number): void;
   /** Overwrites all per-vertex external forces in bulk (packed [fx0, fy0, fz0, ...] in N, zero-alloc). */
   setExternalForces(forces: Float32Array): void;
-  /** Overwrites external forces on specific vertices (forces length = indices.length * 3 in N). */
+  /**
+   * Overwrites external forces on specific vertices (packed xyz in N).
+   * All vertex indices must be integers in range; an invalid batch leaves existing forces unchanged.
+   */
   setVertexForces(indices: Uint32Array | number[], forces: Float32Array): void;
   /** Applies instantaneous impulse in N·s (Δv = J / m). Omit vertexIndex to apply uniformly. */
   applyImpulse(impulse: Vec3Tuple, vertexIndex?: number): void;

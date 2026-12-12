@@ -182,6 +182,36 @@ test.describe('nedo-web-sim WebGPU engine & API contracts', () => {
     expect(result).toEqual({ badAdd: true, afterBadAdd: 0, badRefit: true, nanRefit: true, finalCount: 1 });
   });
 
+  test('fractional force and impulse indices cannot alter WebGPU vertex velocities', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const world = await Nedo.createWorld({ backend: 'webgpu', gravity: [0, 0, 0] });
+      try {
+        const grid = Nedo.createClothGrid({ segmentsX: 1, segmentsY: 1 });
+        const cloth = world.addCloth({ positions: grid.positions, triangles: grid.triangles });
+        const before = Array.from(await cloth.readVelocities());
+        const rejected = [
+          () => cloth.applyForce([1, 0, 0], 1.5),
+          () => cloth.applyImpulse([1, 0, 0], 1.5),
+          () => cloth.setVertexForces([1.5], new Float32Array([1, 0, 0])),
+        ].map(call => {
+          try { call(); return false; }
+          catch (error) { return error instanceof Nedo.ConfigValidationError; }
+        });
+        const after = Array.from(await cloth.readVelocities());
+        cloth.applyImpulse([0.001, 0, 0], 1);
+        const valid = Array.from(await cloth.readVelocities());
+        return { rejected, before, after, valid };
+      } finally {
+        world.dispose();
+      }
+    });
+    expect(result.after).toEqual(result.before);
+    expect(result.rejected).toEqual([true, true, true]);
+    expect(result.valid[3]).toBeGreaterThan(result.before[3]);
+    expect(result.valid[0]).toBe(result.before[0]);
+  });
+
   test('preserves live GPU state across body spawn, removal, and density change without CPU readback', async ({
     page,
   }) => {
