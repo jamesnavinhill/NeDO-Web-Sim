@@ -447,7 +447,7 @@ const stay = world.addSurfaceAttachment({
   triangleIndex: 42,
   barycentric: [0.5, 0.25, 0.25],
   localOffset: [0, 0, 0.0045], // tracks triangle normal/tangent frame as skin deforms
-  stiffness: 46,
+  stiffness: 46,               // 0 is also valid for damping-only attachments
   damping: 0.95,               // finite non-negative relative-velocity damping (N·s/m)
 });
 
