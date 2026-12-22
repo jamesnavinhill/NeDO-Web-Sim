@@ -375,7 +375,7 @@ For Three.js `WebGLRenderer` and raw WebGL2 apps on WebGPU-capable browsers:
 // 'nedo-web-sim'         : Renderer-independent core (World, Bodies, Colliders, Mesh utils, Presets)
 // 'nedo-web-sim/three'   : Three.js WebGPURenderer + WebGLRenderer adapter & TSL helpers
 // 'nedo-web-sim/webgl'   : Low-level async snapshot bridge for non-Three.js WebGL apps
-// 'nedo-web-sim/weights' : Optional inline bundled default weights for zero-config bundlers
+// 'nedo-web-sim/weights' : Load-on-demand bundled weight assets & URLs for zero-config bundlers
 // 'nedo-web-sim/testing' : CPU reference runner & numerical verification helpers
 
 // ── Capabilities & World Creation ────────────────────────────────────────

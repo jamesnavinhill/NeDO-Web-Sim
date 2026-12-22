@@ -1544,7 +1544,14 @@ export class NedoWorld implements World {
     }
     for (let i = 0; i < this.springs.length; i++) {
       const sp = this.springs[i];
-      if (sp.enabled && sp.body.enabled && (!sp.surfaceBody || sp.surfaceBody.enabled) && sp.stiffness > 0) return false;
+      if (
+        sp.enabled &&
+        sp.body.enabled &&
+        (!sp.surfaceBody || sp.surfaceBody.enabled) &&
+        (sp.stiffness > 0 || sp.damping > 0)
+      ) {
+        return false;
+      }
     }
     if (this.groupSleeping.length === 0) return false;
     let anyEnabled = false;
