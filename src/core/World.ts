@@ -343,6 +343,8 @@ function packVertexFlags(
 
 interface InternalSpring {
   id: number;
+  /** Slot in the last packed spring array; refreshed whenever constraints are repacked. */
+  packedSlot?: number;
   body: InternalBodyRecord;
   surfaceBody?: InternalBodyRecord;
   localVerts: [number, number, number, number];
@@ -5907,6 +5909,7 @@ export class NedoWorld implements World {
         const spU32 = this.springScratchU32;
         for (let i = 0; i < nSp; i++) {
           const s = this.springs[i];
+          s.packedSlot = i;
           const vo = s.body.vertOffset;
           const o = i * 20;
           // vec4 0: targetAndK
@@ -5950,7 +5953,8 @@ export class NedoWorld implements World {
         }
         this.gpu.encodeUploadConstraints(encoder, this.springScratch, nSp, this.stitchScratch, nSt);
       } else if (this.cpuState) {
-        this.cpuState.springs = this.springs.map((s) => {
+        this.cpuState.springs = this.springs.map((s, i) => {
+          s.packedSlot = i;
           const vo = s.body.vertOffset;
           return {
             verts: [
@@ -5994,7 +5998,8 @@ export class NedoWorld implements World {
           for (let i = 0; i < nAtt; i++) {
             const a = this.surfaceAttachments[i];
             const svo = a.surfaceBody.vertOffset;
-            const slot = this.springs.indexOf(a.spring);
+            const cachedSlot = a.spring.packedSlot ?? -1;
+            const slot = this.springs[cachedSlot] === a.spring ? cachedSlot : -1;
             const o = i * 12;
             u32[o] = svo + a.v0;
             u32[o + 1] = svo + a.v1;
@@ -6014,7 +6019,8 @@ export class NedoWorld implements World {
       } else if (this.cpuState) {
         this.cpuState.surfaceAttachments = this.surfaceAttachments.map((a) => {
           const svo = a.surfaceBody.vertOffset;
-          const slot = this.springs.indexOf(a.spring);
+          const cachedSlot = a.spring.packedSlot ?? -1;
+          const slot = this.springs[cachedSlot] === a.spring ? cachedSlot : -1;
           return {
             v0: svo + a.v0,
             v1: svo + a.v1,

@@ -287,6 +287,7 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
   - **Animated membrane rest-shape cache:** re-enabling a pooled animated body, moving or capturing a pin, and removing a pin invalidate the cached rest shape because its inputs include the pin-controlled inertial pose.
   - Surface attachment force caps and velocity damping are validated as finite and non-negative before allocating a spring.
   - Surface attachment relative-velocity damping remains active when its positional stiffness is zero.
+  - Surface attachment synchronization caches each spring's packed slot on constraint repacking, so rebuilding live triangle target records uses constant-time slot lookups, not a per-attachment linear search.
 - **Tet-DAT Inversion Guard, Twist-Free Swept Kinematic DAT & Adaptive Predict Sweeps**:
   - Adaptive predict sweeps seed their ballistic speed estimate from cloth/soft-body creation-time `initialVelocities` and reset velocities. Initially disabled bodies retain this hint until enabled, rather than spending it while pooled.
   - `datTruncateTet.wgsl` checks every tetrahedron's cubic volume polynomial $J(t) = \det(F(t))$ along the linear step $x^{(k)} \to x^{\text{proposed}}$ using Bernstein convex-hull fast rejection and monotone critical-point bisection, writing `atomicMin` into `fractionsU32` whenever $J(t) < J_{\min}$.

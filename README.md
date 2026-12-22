@@ -451,6 +451,7 @@ const stay = world.addSurfaceAttachment({
   damping: 0.95,               // finite non-negative relative-velocity damping (N·s/m)
 });
 
+// Surface attachment slot packing is linear in spring/attachment count, including after removals.
 const syncGroup = createThreeSyncGroup({
   renderer,
   world,
