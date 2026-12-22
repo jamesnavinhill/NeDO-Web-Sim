@@ -1893,9 +1893,14 @@ export function evalRigidBaseForcesCpu(
  * Gauss-Seidel kinematic mimic projection enforcing `q_follower = multiplier * q_leader + offset`
  * for `'prismatic'` and `'revolute'` joints (exact parity with `rigidMimicProject.wgsl`).
  */
-export function projectJointMimicsCpu(scene: CpuRigidScene): void {
+export function projectJointMimicsCpu(scene: CpuRigidScene, badGroups?: Uint8Array): void {
   const mimics = scene.mimics;
   if (!mimics || mimics.length === 0) return;
+
+  const isBadGroup = (idx: number): boolean => {
+    if (!badGroups || idx < 0) return false;
+    return badGroups[scene.bodyGroup[idx]] !== 0;
+  };
 
   const getBodyPos = (idx: number): Vec3 =>
     idx >= 0 ? [scene.bodyPos[idx * 3], scene.bodyPos[idx * 3 + 1], scene.bodyPos[idx * 3 + 2]] : [0, 0, 0];
@@ -1944,6 +1949,7 @@ export function projectJointMimicsCpu(scene: CpuRigidScene): void {
     const jf = scene.joints[mm.followerJoint];
     const jl = scene.joints[mm.leaderJoint];
     if (!jf || !jl || !jf.enabled || !jl.enabled || jf.type !== jl.type) continue;
+    if (isBadGroup(jf.parent) || isBadGroup(jf.child) || isBadGroup(jl.parent) || isBadGroup(jl.child)) continue;
 
     let C = 0;
     let aF: Vec3;
@@ -1964,7 +1970,7 @@ export function projectJointMimicsCpu(scene: CpuRigidScene): void {
       continue;
     }
 
-    if (Math.abs(C) <= 1e-12) continue;
+    if (!Number.isFinite(C) || Math.abs(C) <= 1e-12) continue;
 
     const bIds: number[] = [];
     const jVecs: Vec3[] = [];
@@ -2122,6 +2128,7 @@ export function iterateRigidOptimizerCpu(
   const hasMimics = (scene.mimics?.length ?? 0) > 0;
   const posBefore = hasMimics ? new Float32Array(scene.bodyPos) : null;
   const rotBefore = hasMimics ? new Float32Array(scene.bodyRot) : null;
+  const badGroups = hasMimics ? new Uint8Array(scene.numGroups) : null;
 
   // Filter non-finite rows (including log scale & gradient) & apply body pose updates
   for (let b = 0; b < B; b++) {
@@ -2137,7 +2144,10 @@ export function iterateRigidOptimizerCpu(
         finite = false;
       }
     }
-    if (!finite) continue;
+    if (!finite) {
+      if (badGroups) badGroups[g] = 1;
+      continue;
+    }
     const upd = applyRigidBodyUpdate(
       [scene.bodyPos[b * 3], scene.bodyPos[b * 3 + 1], scene.bodyPos[b * 3 + 2]],
       [scene.bodyRot[b * 4], scene.bodyRot[b * 4 + 1], scene.bodyRot[b * 4 + 2], scene.bodyRot[b * 4 + 3]],
@@ -2157,7 +2167,7 @@ export function iterateRigidOptimizerCpu(
   if (hasMimics && posBefore && rotBefore) {
     const posProposed = new Float32Array(scene.bodyPos);
     const rotProposed = new Float32Array(scene.bodyRot);
-    projectJointMimicsCpu(scene);
+    projectJointMimicsCpu(scene, badGroups ?? undefined);
     for (let b = 0; b < B; b++) {
       if (scene.bodyKinematic[b]) continue;
       const unchanged =

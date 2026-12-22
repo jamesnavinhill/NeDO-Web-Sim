@@ -455,4 +455,171 @@ describe('Deformable Animated Character Bodies (CPU reference & mathematical inv
 
     world.dispose();
   });
+
+  it('applies relative-velocity damping (not world-space drag) on SurfaceAttachment over a fast-moving AnimatedBody', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, 0, 0],
+      fixedDt: 1 / 180,
+      solverIterations: 8,
+      kinematicInterpolation: true,
+      contact: { dat: false, selfContact: false },
+    });
+
+    const skinMesh = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0, 0] });
+    const anim = world.addAnimatedBody({
+      positions: skinMesh.positions,
+      triangles: skinMesh.triangles,
+      targetStiffness: 600,
+      regularization: 'none',
+    });
+
+    const patchMesh = createClothGrid({ width: 0.1, height: 0.1, segmentsX: 1, segmentsY: 1, center: [0, 0.01, 0] });
+    const cloth = world.addCloth({
+      positions: patchMesh.positions,
+      triangles: patchMesh.triangles,
+      material: ClothPresets.cotton,
+    });
+
+    // Attach all 4 cloth vertices to the animated body with strong damping = 8 N*s/m.
+    // With world-space damping, 8 * 180 = 1440 N/m > stiffness 900 N/m, braking the cloth to ~0 m/s!
+    // With proper relative-velocity damping ((p - t) - (pPrev - tPrev)) / dt, the cloth must ride cleanly with zero lag.
+    for (let v = 0; v < 4; v++) {
+      world.addSurfaceAttachment({
+        body: cloth,
+        vertexIndex: v,
+        surfaceBody: anim,
+        triangleIndex: 0,
+        barycentric: [1 / 3, 1 / 3, 1 / 3],
+        localOffset: [
+          patchMesh.positions[v * 3],
+          patchMesh.positions[v * 3 + 2],
+          0.01,
+        ],
+        stiffness: 900,
+        damping: 8,
+      });
+    }
+
+    // Translate the animated body steadily along +X at 1.0 m/s for 0.25 s (45 substeps = 15 frames of 3 substeps)
+    const curTarget = new Float32Array(skinMesh.positions);
+    const frameDx = 1.0 / 60;
+    for (let frame = 0; frame < 15; frame++) {
+      for (let i = 0; i < curTarget.length; i += 3) curTarget[i] += frameDx;
+      anim.setTargetPositions(curTarget);
+      world.step(3);
+    }
+
+    const animPos = await anim.readPositions();
+    const clothPos = await cloth.readPositions();
+    // Average X of cloth should track triangle 0's live centroid within < 1 mm
+    // (world-space damping creates v * damp / k = 1.0 * 8 / 900 = 8.9 mm steady-state drag lag!).
+    let avgClothX = 0;
+    for (let v = 0; v < 4; v++) avgClothX += clothPos[v * 3];
+    avgClothX /= 4;
+    const t0 = skinMesh.triangles[0] * 3;
+    const t1 = skinMesh.triangles[1] * 3;
+    const t2 = skinMesh.triangles[2] * 3;
+    const tri0CentroidX = (animPos[t0] + animPos[t1] + animPos[t2]) / 3;
+    expect(Math.abs(avgClothX - tri0CentroidX)).toBeLessThan(0.001);
+
+    world.dispose();
+  });
+
+  it('uses cloth material.friction (not clothFriction) for cloth-vs-AnimatedBody tangential contact friction', async () => {
+    const runSlip = async (bodyFric: number, clothSelfFric: number): Promise<number> => {
+      const w = await createWorld({
+        backend: 'cpu-ref',
+        gravity: [0, -9.81, 0],
+        fixedDt: 1 / 300,
+        solverIterations: 8,
+        contact: {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.02,
+          clothContactRadius: 0.002,
+          clothContactStiffness: 1000,
+          bodyContactRadius: 0.006,
+          bodyContactStiffness: 4000,
+          frictionEps: 0.01,
+        },
+      });
+      const skin = createClothGrid({ width: 0.4, height: 0.4, segmentsX: 2, segmentsY: 2, center: [0, 0, 0] });
+      w.addAnimatedBody({
+        positions: skin.positions,
+        triangles: skin.triangles,
+        targetStiffness: 1200,
+        regularization: 'none',
+        friction: 0.9,
+      });
+      const clothMesh = createClothGrid({ width: 0.14, height: 0.14, segmentsX: 2, segmentsY: 2, center: [0, 0.0045, 0], rotationY: 0.15 });
+      const cloth = w.addCloth({
+        positions: clothMesh.positions,
+        triangles: clothMesh.triangles,
+        material: { ...ClothPresets.cotton, friction: bodyFric, clothFriction: clothSelfFric },
+      });
+      // Apply horizontal pull along +X while gravity presses cloth onto the animated body
+      cloth.applyForce([0.12, 0, 0]);
+      w.step(40);
+      const pos = await cloth.readPositions();
+      let avgX = 0;
+      for (let i = 0; i < pos.length; i += 3) avgX += pos[i];
+      w.dispose();
+      return avgX / (pos.length / 3);
+    };
+
+    // High body friction (0.8) with zero clothFriction (0.0) must resist slip far more than zero body friction (0.0) with high clothFriction (0.8)
+    const slipHighBodyFric = await runSlip(0.8, 0.0);
+    const slipZeroBodyFric = await runSlip(0.0, 0.8);
+    expect(slipHighBodyFric).toBeLessThan(slipZeroBodyFric * 0.5);
+  });
+
+  it('wakes a sleeping neighbor cloth on substep 0 when a stationary AnimatedBody moves toward it via setTargetPositions', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, 0, 0],
+      fixedDt: 1 / 300,
+      solverIterations: 6,
+      sleeping: { enabled: true, speedThreshold: 0.02, quietTime: 0.01 },
+      contact: {
+        dat: true,
+        selfContact: true,
+        queryRadius: 0.015,
+        bodyContactRadius: 0.004,
+        bodyContactStiffness: 2000,
+      },
+    });
+
+    // Place an AnimatedBody 0.16 m below a free cloth (strictly outside 2 * aabbPad = 0.10 m so they start separated)
+    const skin = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.1, 0] });
+    const anim = world.addAnimatedBody({
+      positions: skin.positions,
+      triangles: skin.triangles,
+      targetStiffness: 500,
+      solverGroup: 0,
+    });
+    const clothMesh = createClothGrid({ width: 0.16, height: 0.16, segmentsX: 2, segmentsY: 2, center: [0, 0.26, 0] });
+    const cloth = world.addCloth({
+      positions: clothMesh.positions,
+      triangles: clothMesh.triangles,
+      material: ClothPresets.cotton,
+      solverGroup: 1,
+    });
+
+    // Let both bodies fall asleep under zero gravity
+    world.step(30);
+    expect(anim.isSleeping).toBe(true);
+    expect(cloth.isSleeping).toBe(true);
+
+    // Suddenly move the stationary AnimatedBody upward into the sleeping cloth (velCurr is 0 before this substep!)
+    const nextTarget = new Float32Array(skin.positions);
+    for (let i = 0; i < nextTarget.length; i += 3) nextTarget[i + 1] += 0.15;
+    anim.setTargetPositions(nextTarget);
+    world.step(1);
+
+    // Swept target AABB must wake the cloth immediately on substep 0!
+    expect(anim.isSleeping).toBe(false);
+    expect(cloth.isSleeping).toBe(false);
+    world.dispose();
+  });
 });

@@ -208,6 +208,7 @@ interface InternalBodyRecord {
   velocities: Float32Array;
   masses: Float32Array;
   pinned: Uint8Array;
+  pinnedCount: number;
   pinTargets: Float32Array;
   prevPinTargets: Float32Array;
   movedPins: Uint32Array;
@@ -258,6 +259,12 @@ interface PendingRangeImpulse {
   dvx: number;
   dvy: number;
   dvz: number;
+}
+
+interface PendingRangeMassScale {
+  body: InternalBodyRecord;
+  scale: number;
+  isAnimated: boolean;
 }
 
 const PATCH_OP_SET_PIN_EXPLICIT = 0;
@@ -562,6 +569,7 @@ export class NedoWorld implements World {
   private constraintsDirty = false;
   private surfAttDirty = false;
   private animTargetsDirty = false;
+  private animRestDirty = true;
   private filtersDirty = false;
   private bodyFlagsDirty = false;
   private renderExportStale = false;
@@ -574,6 +582,7 @@ export class NedoWorld implements World {
   private pendingImpulseSlot = new Map<number, number>();
   private pendingMassSlot = new Map<number, number>();
   private pendingRangeImpulses: PendingRangeImpulse[] = [];
+  private pendingRangeMassScales: PendingRangeMassScale[] = [];
 
   // CPU mirror state (used when backend === 'cpu-ref')
   private cpuState: CpuSceneState | null = null;
@@ -591,7 +600,7 @@ export class NedoWorld implements World {
   private bodyParamsScratch = new Float32Array(0);
   private analyticScratch = new Float32Array(16 * 28);
   private analyticScratchU32 = new Uint32Array(this.analyticScratch.buffer);
-  private springScratch = new Float32Array(64 * 16);
+  private springScratch = new Float32Array(64 * 20);
   private springScratchU32 = new Uint32Array(this.springScratch.buffer);
   private stitchScratch = new Float32Array(64 * 8);
   private stitchScratchU32 = new Uint32Array(this.stitchScratch.buffer);
@@ -637,6 +646,8 @@ export class NedoWorld implements World {
     numSurfaceAttachments: 0,
     animInterpAlpha: 1.0,
     hasAnimatedLaplacian: false,
+    needAnimRestShapeUpdate: false,
+    hasAnyPinned: false,
     aabbPad: 0.06,
     sleepingEnabled: false,
     sleepSpeedThreshold: 0.01,
@@ -1067,7 +1078,8 @@ export class NedoWorld implements World {
     const movedCols = this.hasMovedColliders();
     const movedPins = this.hasMovedPins();
     const movedSprings = this.hasMovedSprings();
-    const useMultiInterp = count > 1 && this.kinematicInterpolation && (movedCols || movedPins || movedSprings);
+    const movedAnim = this.hasMovedAnimBodies();
+    const useMultiInterp = count > 1 && this.kinematicInterpolation && (movedCols || movedPins || movedSprings || movedAnim);
     if (useMultiInterp) {
       if (movedCols) this.snapshotColliderInterpEndpoints();
       if (movedSprings) this.snapshotSpringInterpEndpoints();
@@ -1086,6 +1098,7 @@ export class NedoWorld implements World {
       win.movedCols = movedCols;
       win.movedPins = movedPins;
       win.movedSprings = movedSprings;
+      win.movedAnim = movedAnim;
       win.isFirstBatch = isFirstBatch;
       win.isLastBatch = isLastBatch;
       const enc = this.device.createCommandEncoder({ label: isLastBatch ? 'nedo-step-and-sync' : 'nedo-world-step' });
@@ -1382,9 +1395,14 @@ export class NedoWorld implements World {
         if (px < lx) lx = px; if (py < ly) ly = py; if (pz < lz) lz = pz;
         if (px > hx) hx = px; if (py > hy) hy = py; if (pz > hz) hz = pz;
         if (!isSleep) {
-          const nx = px + st.velocities[o] * dt;
-          const ny = py + st.velocities[o + 1] * dt;
-          const nz = pz + st.velocities[o + 2] * dt;
+          let nx = px + st.velocities[o] * dt;
+          let ny = py + st.velocities[o + 1] * dt;
+          let nz = pz + st.velocities[o + 2] * dt;
+          if (b.kind === 'animated' && st.animNextTarget && !st.pinned[vo + i]) {
+            nx = st.animNextTarget[o];
+            ny = st.animNextTarget[o + 1];
+            nz = st.animNextTarget[o + 2];
+          }
           if (nx < lx) lx = nx; if (ny < ly) ly = ny; if (nz < lz) lz = nz;
           if (nx > hx) hx = nx; if (ny > hy) hy = ny; if (nz > hz) hz = nz;
         }
@@ -1498,7 +1516,8 @@ export class NedoWorld implements World {
       this.animTargetsDirty ||
       this.filtersDirty ||
       this.pendingPatchCount > 0 ||
-      this.pendingRangeImpulses.length > 0
+      this.pendingRangeImpulses.length > 0 ||
+      this.pendingRangeMassScales.length > 0
     ) {
       return false;
     }
@@ -1737,12 +1756,38 @@ export class NedoWorld implements World {
     this.patchOpsF32[o + 7] = mass;
   }
 
+  private queueRangeMassScale(rec: InternalBodyRecord, scale: number, isAnimated: boolean): void {
+    // If individual mass patches are already pending for this body (e.g. a same-frame transition across 0),
+    // update them directly instead of stacking a range multiply on top.
+    if (this.pendingMassSlot.size > 0) {
+      const start = rec.vertOffset;
+      const end = start + rec.vertexCount;
+      for (const gv of this.pendingMassSlot.keys()) {
+        if (gv >= start && gv < end) {
+          for (let i = 0; i < rec.vertexCount; i++) {
+            this.queueMassPatch(rec.vertOffset + i, rec.masses[i]);
+          }
+          return;
+        }
+      }
+    }
+    for (let i = 0; i < this.pendingRangeMassScales.length; i++) {
+      const entry = this.pendingRangeMassScales[i];
+      if (entry.body === rec) {
+        entry.scale *= scale;
+        return;
+      }
+    }
+    this.pendingRangeMassScales.push({ body: rec, scale, isAnimated });
+  }
+
   private clearPendingPatches(): void {
     this.pendingPatchCount = 0;
     this.pendingPinSlot.clear();
     this.pendingImpulseSlot.clear();
     this.pendingMassSlot.clear();
     this.pendingRangeImpulses.length = 0;
+    this.pendingRangeMassScales.length = 0;
   }
 
   private purgePendingPatchesForBody(rec: InternalBodyRecord): void {
@@ -1757,7 +1802,7 @@ export class NedoWorld implements World {
         const ro = i * 8;
         const op = this.patchOpsU32[ro];
         const gv = this.patchOpsU32[ro + 1];
-        if (gv >= start && gv < end && (op === PATCH_OP_SET_PIN_EXPLICIT || op === PATCH_OP_SET_PIN_CAPTURE || op === PATCH_OP_UNPIN || op === PATCH_OP_ADD_IMPULSE_VERT)) {
+        if (gv >= start && gv < end && (op === PATCH_OP_SET_PIN_EXPLICIT || op === PATCH_OP_SET_PIN_CAPTURE || op === PATCH_OP_UNPIN || op === PATCH_OP_ADD_IMPULSE_VERT || op === PATCH_OP_SET_MASS)) {
           continue;
         }
         if (writeIdx !== i) {
@@ -1777,6 +1822,9 @@ export class NedoWorld implements World {
     }
     if (this.pendingRangeImpulses.length > 0) {
       this.pendingRangeImpulses = this.pendingRangeImpulses.filter((imp) => imp.body !== rec);
+    }
+    if (this.pendingRangeMassScales.length > 0) {
+      this.pendingRangeMassScales = this.pendingRangeMassScales.filter((ms) => ms.body !== rec);
     }
   }
 
@@ -1799,12 +1847,24 @@ export class NedoWorld implements World {
         );
       }
     }
+    for (let i = 0; i < this.pendingRangeMassScales.length; i++) {
+      const ms = this.pendingRangeMassScales[i];
+      if (!ms.body.disposed && ms.body.hasLiveState) {
+        this.gpu.encodeRangeMassScale(
+          encoder,
+          ms.body.vertOffset,
+          ms.body.vertexCount,
+          ms.scale,
+          ms.isAnimated,
+        );
+      }
+    }
     this.clearPendingPatches();
   }
 
   private flushPendingPatchesImmediate(): void {
     if (!this.gpu || !this.device || !this.gpu.hasTopology) return;
-    if (this.pendingPatchCount === 0 && this.pendingRangeImpulses.length === 0) return;
+    if (this.pendingPatchCount === 0 && this.pendingRangeImpulses.length === 0 && this.pendingRangeMassScales.length === 0) return;
     const enc = this.device.createCommandEncoder({ label: 'nedo-flush-patches' });
     this.flushPendingPatchesToEncoder(enc);
     this.device.queue.submit([enc.finish()]);
@@ -1838,6 +1898,7 @@ export class NedoWorld implements World {
     for (let i = 0; i < N; i++) masses[i] = topo.vertexArea[i] * mat.density;
 
     const pinned = new Uint8Array(N);
+    let pinnedCount = 0;
     const pinTargets = new Float32Array(initPos);
     if (desc.pinnedVertices) {
       for (let k = 0; k < desc.pinnedVertices.length; k++) {
@@ -1845,7 +1906,10 @@ export class NedoWorld implements World {
         if (!Number.isInteger(idx) || idx < 0 || idx >= N) {
           throw new ConfigValidationError(`Pinned vertex index ${idx} must be an integer in [0, ${N}).`);
         }
-        pinned[idx] = 1;
+        if (pinned[idx] === 0) {
+          pinned[idx] = 1;
+          pinnedCount++;
+        }
       }
     }
 
@@ -1883,6 +1947,7 @@ export class NedoWorld implements World {
       velocities: initVel,
       masses,
       pinned,
+      pinnedCount,
       pinTargets,
       prevPinTargets: new Float32Array(pinTargets),
       movedPins: new Uint32Array(N),
@@ -1954,6 +2019,7 @@ export class NedoWorld implements World {
     }
 
     const pinned = new Uint8Array(N);
+    let pinnedCount = 0;
     const pinTargets = new Float32Array(initPos);
     if (desc.pinnedVertices) {
       for (let k = 0; k < desc.pinnedVertices.length; k++) {
@@ -1961,7 +2027,10 @@ export class NedoWorld implements World {
         if (!Number.isInteger(idx) || idx < 0 || idx >= N) {
           throw new ConfigValidationError(`Pinned vertex index ${idx} must be an integer in [0, ${N}).`);
         }
-        pinned[idx] = 1;
+        if (pinned[idx] === 0) {
+          pinned[idx] = 1;
+          pinnedCount++;
+        }
       }
     }
 
@@ -1999,6 +2068,7 @@ export class NedoWorld implements World {
       velocities: initVel,
       masses,
       pinned,
+      pinnedCount,
       pinTargets,
       prevPinTargets: new Float32Array(pinTargets),
       movedPins: new Uint32Array(N),
@@ -2081,6 +2151,7 @@ export class NedoWorld implements World {
     }
 
     const pinned = new Uint8Array(N);
+    let pinnedCount = 0;
     const pinTargets = new Float32Array(initPos);
     if (desc.pinnedVertices) {
       for (let k = 0; k < desc.pinnedVertices.length; k++) {
@@ -2088,7 +2159,10 @@ export class NedoWorld implements World {
         if (!Number.isInteger(idx) || idx < 0 || idx >= N) {
           throw new ConfigValidationError(`Pinned vertex index ${idx} must be an integer in [0, ${N}).`);
         }
-        pinned[idx] = 1;
+        if (pinned[idx] === 0) {
+          pinned[idx] = 1;
+          pinnedCount++;
+        }
       }
     }
 
@@ -2126,6 +2200,7 @@ export class NedoWorld implements World {
       velocities: initVel,
       masses,
       pinned,
+      pinnedCount,
       pinTargets,
       prevPinTargets: new Float32Array(pinTargets),
       movedPins: new Uint32Array(N),
@@ -2235,7 +2310,10 @@ export class NedoWorld implements World {
         const wasPinned = rec.pinned[vertexIndex] !== 0;
         const wasCaptured = rec.pinCapturedOnGpu[vertexIndex] !== 0;
         const teleport = options?.teleport === true;
-        rec.pinned[vertexIndex] = 1;
+        if (!wasPinned) {
+          rec.pinned[vertexIndex] = 1;
+          rec.pinnedCount++;
+        }
         if (target) {
           rec.pinTargets[vertexIndex * 3] = target[0];
           rec.pinTargets[vertexIndex * 3 + 1] = target[1];
@@ -2313,7 +2391,10 @@ export class NedoWorld implements World {
         if (rec.disposed || world._isDisposed) return;
         if (!Number.isInteger(vertexIndex) || vertexIndex < 0 || vertexIndex >= rec.vertexCount) return;
         world.wakeGroup(rec.solverGroup);
-        rec.pinned[vertexIndex] = 0;
+        if (rec.pinned[vertexIndex] !== 0) {
+          rec.pinned[vertexIndex] = 0;
+          rec.pinnedCount = Math.max(0, rec.pinnedCount - 1);
+        }
         if ((rec.pinMovedMark[vertexIndex] & 2) !== 0) {
           rec.pinMovedMark[vertexIndex] &= ~2;
           rec.activeMovedPinCount = Math.max(0, rec.activeMovedPinCount - 1);
@@ -2340,7 +2421,10 @@ export class NedoWorld implements World {
           const tz = targets[k * 3 + 2];
           const wasPinned = rec.pinned[v] !== 0;
           const wasCaptured = rec.pinCapturedOnGpu[v] !== 0;
-          rec.pinned[v] = 1;
+          if (!wasPinned) {
+            rec.pinned[v] = 1;
+            rec.pinnedCount++;
+          }
           rec.pinCapturedOnGpu[v] = 0;
           rec.pinTargets[v * 3] = tx;
           rec.pinTargets[v * 3 + 1] = ty;
@@ -2923,6 +3007,7 @@ export class NedoWorld implements World {
           rec.animTargetsDirty = false;
           rec.animTargetsSnapPrev = false;
           rec.animHasMotion = false;
+          world.animRestDirty = true;
         }
         rec.pinMovedMark.fill(0);
         rec.pinCapturedOnGpu.fill(0);
@@ -3087,13 +3172,21 @@ export class NedoWorld implements World {
           }
           rec.animTargetsDirty = true;
           world.animTargetsDirty = true;
+          world.animRestDirty = true;
           world.wakeGroup(rec.solverGroup);
+          for (let a = 0; a < world.surfaceAttachments.length; a++) {
+            const att = world.surfaceAttachments[a];
+            if (!att.disposed && att.enabled && att.surfaceBody === rec && att.body.enabled) {
+              world.wakeGroup(att.body.solverGroup);
+            }
+          }
         },
         setTargetStiffness(stiffness: number) {
           if (rec.disposed || world._isDisposed) return;
           if (!Number.isFinite(stiffness) || stiffness < 0) {
             throw new ConfigValidationError(`AnimatedBody targetStiffness must be finite and >= 0 (got ${stiffness}).`);
           }
+          const prevK = rec.animTargetStiffness ?? 0;
           rec.animTargetStiffness = stiffness;
           const sc = rec.animVertexStiffnessScale;
           for (let i = 0; i < rec.vertexCount; i++) {
@@ -3101,8 +3194,16 @@ export class NedoWorld implements World {
           }
           if (rec.hasLiveState) {
             if (world.gpu) {
-              for (let i = 0; i < rec.vertexCount; i++) {
-                world.queueMassPatch(rec.vertOffset + i, rec.masses[i]);
+              if (prevK > 0 && stiffness > 0) {
+                world.queueRangeMassScale(rec, stiffness / prevK, true);
+              } else {
+                // Crossing 0 clamps posMass.w to -1e-20, so restore exact per-vertex stiffness scale via mass patches
+                if (world.pendingRangeMassScales.length > 0) {
+                  world.pendingRangeMassScales = world.pendingRangeMassScales.filter((ms) => ms.body !== rec);
+                }
+                for (let i = 0; i < rec.vertexCount; i++) {
+                  world.queueMassPatch(rec.vertOffset + i, rec.masses[i]);
+                }
               }
             } else if (world.cpuState) {
               world.cpuState.masses.set(rec.masses, rec.vertOffset);
@@ -3117,6 +3218,7 @@ export class NedoWorld implements World {
           }
           rec.animMembraneStiffness = stiffness;
           world.materialDirty = true;
+          world.animRestDirty = true;
           world.wakeGroup(rec.solverGroup);
         },
         setRegularization(mode: AnimatedBodyRegularization) {
@@ -3126,6 +3228,7 @@ export class NedoWorld implements World {
           }
           rec.animRegularization = mode;
           world.materialDirty = true;
+          world.animRestDirty = true;
           world.wakeGroup(rec.solverGroup);
         },
         setFriction(friction: number) {
@@ -5409,6 +5512,7 @@ export class NedoWorld implements World {
     this.constraintsDirty = true;
     this.surfAttDirty = this.surfaceAttachments.length > 0;
     this.animTargetsDirty = false;
+    this.animRestDirty = true;
     this.filtersDirty = false;
     this.groupQuietTime = new Array(numGroups).fill(0);
     this.groupSleeping = new Array(numGroups).fill(false);
@@ -5433,8 +5537,8 @@ export class NedoWorld implements World {
 
     const hasDeformable = this.bodies.length > 0;
 
-    // 1. Batched live GPU vertex patches (pins, targetless pin captures, impulses, density mass updates)
-    if (hasDeformable && this.gpu && encoder && (this.pendingPatchCount > 0 || this.pendingRangeImpulses.length > 0)) {
+    // 1. Batched live GPU vertex patches (pins, targetless pin captures, impulses, density/stiffness mass updates)
+    if (hasDeformable && this.gpu && encoder && (this.pendingPatchCount > 0 || this.pendingRangeImpulses.length > 0 || this.pendingRangeMassScales.length > 0)) {
       this.flushPendingPatchesToEncoder(encoder);
     }
 
@@ -5597,6 +5701,7 @@ export class NedoWorld implements World {
           }
         }
         this.gpu.encodeUploadMaterialBuffers(encoder, vertProps, clothMat, hingeMat, tetData, bodyParams);
+        this.animRestDirty = true;
       } else if (this.cpuState) {
         let cfOff = 0, hOff = 0, tOff = 0;
         for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
@@ -5694,8 +5799,8 @@ export class NedoWorld implements World {
       const nSp = this.springs.length;
       const nSt = this.stitches.length;
       if (this.gpu && encoder) {
-        if (nSp * 16 > this.springScratch.length) {
-          this.springScratch = new Float32Array(Math.max(nSp, 64) * 16);
+        if (nSp * 20 > this.springScratch.length) {
+          this.springScratch = new Float32Array(Math.max(nSp, 64) * 20);
           this.springScratchU32 = new Uint32Array(this.springScratch.buffer);
         }
         if (nSt * 8 > this.stitchScratch.length) {
@@ -5706,7 +5811,7 @@ export class NedoWorld implements World {
         for (let i = 0; i < nSp; i++) {
           const s = this.springs[i];
           const vo = s.body.vertOffset;
-          const o = i * 16;
+          const o = i * 20;
           // vec4 0: targetAndK
           this.springScratch[o] = s.target[0];
           this.springScratch[o + 1] = s.target[1];
@@ -5728,6 +5833,11 @@ export class NedoWorld implements World {
           this.springScratch[o + 13] = s.damping;
           this.springScratch[o + 14] = spEnabled ? 1 : 0;
           this.springScratch[o + 15] = 0;
+          // vec4 4: targetDelta (0 for regular springs; overwritten live by surfaceAttachments.wgsl)
+          this.springScratch[o + 16] = 0;
+          this.springScratch[o + 17] = 0;
+          this.springScratch[o + 18] = 0;
+          this.springScratch[o + 19] = 0;
         }
         const stU32 = this.stitchScratchU32;
         for (let i = 0; i < nSt; i++) {
@@ -6768,12 +6878,18 @@ export class NedoWorld implements World {
       (this.bodies.length > 1 || (this.bodies.length === 1 && this.bodies[0].selfContact));
     let maxBodyContactRadius = this.contact.bodyContactRadius;
     let hasAnimatedLaplacian = false;
+    let hasAnyAnimated = false;
+    let hasAnyPinned = false;
     for (let i = 0; i < this.bodies.length; i++) {
       const b = this.bodies[i];
+      if (b.enabled && b.pinnedCount > 0) hasAnyPinned = true;
       const r = b.kind === 'animated' ? (b.animContactRadius ?? 0) : (b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0);
       if (r > maxBodyContactRadius) maxBodyContactRadius = r;
-      if (b.kind === 'animated' && b.enabled && b.animRegularization === 'laplacian' && (b.animMembraneStiffness ?? 0) > 0) {
-        hasAnimatedLaplacian = true;
+      if (b.kind === 'animated' && b.enabled) {
+        hasAnyAnimated = true;
+        if (b.animRegularization === 'laplacian' && (b.animMembraneStiffness ?? 0) > 0) {
+          hasAnimatedLaplacian = true;
+        }
       }
     }
     let numPlaneColliders = 0;
@@ -6812,6 +6928,8 @@ export class NedoWorld implements World {
     u.numSurfaceAttachments = this.surfaceAttachments.length;
     u.animInterpAlpha = 1.0;
     u.hasAnimatedLaplacian = hasAnimatedLaplacian;
+    u.needAnimRestShapeUpdate = hasAnyAnimated && this.animRestDirty;
+    u.hasAnyPinned = hasAnyPinned;
     u.aabbPad = Math.max(this.contact.queryRadius, maxBodyContactRadius) + 0.05;
     u.sleepingEnabled = this.sleepingCfg.enabled;
     u.sleepSpeedThreshold = this.sleepingCfg.speedThreshold;
@@ -6949,6 +7067,9 @@ export class NedoWorld implements World {
       }
     }
     this.renderExportStale = !exportRender;
+    if (stepUniforms.needAnimRestShapeUpdate && isLastBatch) {
+      this.animRestDirty = false;
+    }
     for (let i = 0; i < this.bodies.length; i++) {
       const b = this.bodies[i];
       if (b.enabled) b.aabbGpuEpoch = b.stateEpoch;
@@ -7386,7 +7507,8 @@ export class NedoWorld implements World {
         this.filtersDirty ||
         this.materialDirty ||
         this.pendingPatchCount > 0 ||
-        this.pendingRangeImpulses.length > 0
+        this.pendingRangeImpulses.length > 0 ||
+        this.pendingRangeMassScales.length > 0
       ) {
         const enc = this.device.createCommandEncoder({ label: 'nedo-telemetry-sync' });
         this.syncDynamicStateToBackend(enc);

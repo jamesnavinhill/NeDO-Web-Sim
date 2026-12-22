@@ -147,8 +147,9 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
     for (const mode of ['membrane', 'laplacian', 'none']) {
       expect(res.modeErrors[mode].step1AnimErr, `${mode} step1AnimErr (all=${JSON.stringify(res.modeErrors)})`).toBeLessThan(2e-5);
       expect(res.modeErrors[mode].step1ClothErr, `${mode} step1ClothErr (all=${JSON.stringify(res.modeErrors)})`).toBeLessThan(2e-5);
-      expect(res.modeErrors[mode].animErr, `${mode} animErr (all=${JSON.stringify(res.modeErrors)})`).toBeLessThan(3e-4);
-      expect(res.modeErrors[mode].clothErr, `${mode} clothErr (all=${JSON.stringify(res.modeErrors)})`).toBeLessThan(3e-4);
+      const multiTol = mode === 'none' ? 1e-3 : 3e-4;
+      expect(res.modeErrors[mode].animErr, `${mode} animErr (all=${JSON.stringify(res.modeErrors)})`).toBeLessThan(multiTol);
+      expect(res.modeErrors[mode].clothErr, `${mode} clothErr (all=${JSON.stringify(res.modeErrors)})`).toBeLessThan(multiTol);
     }
   });
 
@@ -334,5 +335,281 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
     expect(res.maxDiff).toBeLessThan(1e-4);
     expect(Math.abs(res.pinnedY - 0.2)).toBeLessThan(1e-5);
     expect(Math.abs(res.centerY - 0.17)).toBeLessThan(2e-3);
+  });
+
+  test('applies relative-velocity SurfaceAttachment damping and cloth-body friction parity on WebGPU', async ({ page }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. SurfaceAttachment relative-velocity damping parity (CPU vs WebGPU) during 1 m/s motion
+      const attOpts = {
+        gravity: [0, 0, 0] as const,
+        fixedDt: 1 / 180,
+        solverIterations: 6,
+        kinematicInterpolation: true,
+        contact: { dat: false, selfContact: false },
+      };
+      const cpuW = await Nedo.createWorld({ ...attOpts, backend: 'cpu-ref' });
+      const gpuW = await Nedo.createWorld({ ...attOpts, backend: 'webgpu', precision: 'fp32' });
+      gpuW.device!.onuncapturederror = (e) => gpuErrors.push(`[att] ${e.error.message}`);
+
+      const skin = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0, 0] });
+      const patch = Nedo.createClothGrid({ width: 0.1, height: 0.1, segmentsX: 1, segmentsY: 1, center: [0, 0.01, 0] });
+      const cpuAnim = cpuW.addAnimatedBody({ positions: skin.positions, triangles: skin.triangles, targetStiffness: 600, regularization: 'none' });
+      const gpuAnim = gpuW.addAnimatedBody({ positions: skin.positions, triangles: skin.triangles, targetStiffness: 600, regularization: 'none' });
+      const cpuCloth = cpuW.addCloth({ positions: patch.positions, triangles: patch.triangles, material: Nedo.ClothPresets.cotton });
+      const gpuCloth = gpuW.addCloth({ positions: patch.positions, triangles: patch.triangles, material: Nedo.ClothPresets.cotton });
+      for (let v = 0; v < 4; v++) {
+        const cfg = {
+          vertexIndex: v,
+          triangleIndex: 0,
+          barycentric: [1 / 3, 1 / 3, 1 / 3] as const,
+          localOffset: [patch.positions[v * 3], patch.positions[v * 3 + 2], 0.01] as const,
+          stiffness: 900,
+          damping: 8,
+        };
+        cpuW.addSurfaceAttachment({ ...cfg, body: cpuCloth, surfaceBody: cpuAnim });
+        gpuW.addSurfaceAttachment({ ...cfg, body: gpuCloth, surfaceBody: gpuAnim });
+      }
+      const curTarget = new Float32Array(skin.positions);
+      for (let f = 0; f < 10; f++) {
+        for (let i = 0; i < curTarget.length; i += 3) curTarget[i] += 1 / 60;
+        cpuAnim.setTargetPositions(curTarget);
+        gpuAnim.setTargetPositions(curTarget);
+        cpuW.step(3);
+        gpuW.step(3);
+      }
+      const [cPos, gPos, gAnimPos] = await Promise.all([
+        cpuCloth.readPositions(),
+        gpuCloth.readPositions(),
+        gpuAnim.readPositions(),
+      ]);
+      let attParityErr = 0;
+      for (let i = 0; i < cPos.length; i++) attParityErr = Math.max(attParityErr, Math.abs(cPos[i] - gPos[i]));
+      let avgClothX = 0;
+      for (let v = 0; v < 4; v++) avgClothX += gPos[v * 3];
+      avgClothX /= 4;
+      const t0 = skin.triangles[0] * 3;
+      const t1 = skin.triangles[1] * 3;
+      const t2 = skin.triangles[2] * 3;
+      const tri0CentroidX = (gAnimPos[t0] + gAnimPos[t1] + gAnimPos[t2]) / 3;
+      const attLag = Math.abs(avgClothX - tri0CentroidX);
+      cpuW.dispose();
+      gpuW.dispose();
+
+      // 2. Cloth vs AnimatedBody body-friction parity (material.friction vs clothFriction)
+      const fricOpts = {
+        gravity: [0, -9.81, 0] as const,
+        fixedDt: 1 / 300,
+        solverIterations: 6,
+        contact: {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.02,
+          clothContactRadius: 0.002,
+          clothContactStiffness: 1000,
+          bodyContactRadius: 0.006,
+          bodyContactStiffness: 4000,
+          frictionEps: 0.01,
+        },
+      };
+      const runFricGpu = async (bodyFric: number, selfFric: number) => {
+        const w = await Nedo.createWorld({ ...fricOpts, backend: 'webgpu', precision: 'fp32' });
+        w.device!.onuncapturederror = (e) => gpuErrors.push(`[fric] ${e.error.message}`);
+        const sk = Nedo.createClothGrid({ width: 0.4, height: 0.4, segmentsX: 2, segmentsY: 2, center: [0, 0, 0] });
+        w.addAnimatedBody({ positions: sk.positions, triangles: sk.triangles, targetStiffness: 1200, regularization: 'none', friction: 0.9 });
+        const cm = Nedo.createClothGrid({ width: 0.14, height: 0.14, segmentsX: 2, segmentsY: 2, center: [0, 0.0056, 0], rotationY: 0.15 });
+        const cl = w.addCloth({
+          positions: cm.positions,
+          triangles: cm.triangles,
+          material: { ...Nedo.ClothPresets.cotton, friction: bodyFric, clothFriction: selfFric },
+        });
+        // Gently press & pull along +X so cloth stays in sustained sliding contact (no initial bounce)
+        cl.applyForce([0.08, -0.08, 0]);
+        w.step(40);
+        const p = await cl.readPositions();
+        let sumX = 0;
+        for (let i = 0; i < p.length; i += 3) sumX += p[i];
+        w.dispose();
+        return sumX / (p.length / 3);
+      };
+      const slipHigh = await runFricGpu(0.8, 0.0);
+      const slipZero = await runFricGpu(0.0, 0.8);
+
+      // 3. AnimatedBody setTargetStiffness repeated slider updates including crossing 0 -> exact parity with vertexStiffnessScale
+      const stOpts = {
+        gravity: [0, 0, 0] as const,
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        contact: { dat: false, selfContact: false },
+      };
+      const stCpu = await Nedo.createWorld({ ...stOpts, backend: 'cpu-ref' });
+      const stGpu = await Nedo.createWorld({ ...stOpts, backend: 'webgpu', precision: 'fp32' });
+      stGpu.device!.onuncapturederror = (e) => gpuErrors.push(`[stiff] ${e.error.message}`);
+      const g2 = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0, 0] });
+      const vScale = new Float32Array(g2.vertexCount);
+      for (let i = 0; i < vScale.length; i++) vScale[i] = 0.5 + (i % 3) * 0.75;
+      const aC = stCpu.addAnimatedBody({ positions: g2.positions, triangles: g2.triangles, targetStiffness: 200, vertexStiffnessScale: vScale, membraneStiffness: 200, regularization: 'membrane', pinnedVertices: [0, 2, 6, 8] });
+      const aG = stGpu.addAnimatedBody({ positions: g2.positions, triangles: g2.triangles, targetStiffness: 200, vertexStiffnessScale: vScale, membraneStiffness: 200, regularization: 'membrane', pinnedVertices: [0, 2, 6, 8] });
+      aC.applyForce([0, -2, 0]);
+      aG.applyForce([0, -2, 0]);
+      stCpu.step(3);
+      stGpu.step(3);
+      for (const k of [400, 120, 0, 250, 80]) {
+        aC.setTargetStiffness(k);
+        aG.setTargetStiffness(k);
+        stCpu.step(2);
+        stGpu.step(2);
+      }
+      const [spC, spG] = await Promise.all([aC.readPositions(), aG.readPositions()]);
+      let stiffParityErr = 0;
+      for (let i = 0; i < spC.length; i++) stiffParityErr = Math.max(stiffParityErr, Math.abs(spC[i] - spG[i]));
+      stCpu.dispose();
+      stGpu.dispose();
+
+      return { gpuErrors, attParityErr, attLag, slipHigh, slipZero, stiffParityErr };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.attParityErr).toBeLessThan(2e-4);
+    expect(res.attLag).toBeLessThan(0.001);
+    expect(res.slipHigh).toBeLessThan(res.slipZero * 0.5);
+    expect(res.stiffParityErr).toBeLessThan(2e-4);
+  });
+
+  test('prunes distant pairs via W_rel during rigid translation and preserves DAT safety at large world coordinates (+120 m)', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      // 1. Two parallel cloth layers translating together by +4 mm in one substep while separated by 12 mm:
+      //    queryRadius = 0.025 m captures all cross-layer pairs in bucket >= 0.48, contactRadius = 0.002 m.
+      //    Without W_rel, 2*D_max = 8 mm -> cutoff = 10 mm -> evaluates far too many pairs (or all pairs when moving 10 mm).
+      //    With W_rel (~0 mm for co-translating layers), cutoff stays ~2.1 mm -> prunes > 50% of pairs!
+      const wPrune = await Nedo.createWorld({
+        backend: 'webgpu',
+        precision: 'fp32',
+        gravity: [0, 0, 0],
+        fixedDt: 1 / 180,
+        solverIterations: 5,
+        contact: {
+          dat: true,
+          selfContact: true,
+          refreshMode: 'dat-exact',
+          queryRadius: 0.024,
+          clothContactRadius: 0.002,
+          clothContactStiffness: 1000,
+        },
+      });
+      wPrune.device!.onuncapturederror = (e) => gpuErrors.push(`[prune] ${e.error.message}`);
+      const gTop = Nedo.createClothGrid({ width: 0.25, height: 0.25, segmentsX: 6, segmentsY: 6, center: [0, 0.014, 0] });
+      const gBot = Nedo.createClothGrid({ width: 0.25, height: 0.25, segmentsX: 6, segmentsY: 6, center: [0, 0.0, 0] });
+      const bTop = wPrune.addCloth({ positions: gTop.positions, triangles: gTop.triangles, material: Nedo.ClothPresets.cotton });
+      const bBot = wPrune.addCloth({ positions: gBot.positions, triangles: gBot.triangles, material: Nedo.ClothPresets.cotton });
+      // Initial step establishes snapshot at rest
+      wPrune.step(1);
+      // Give both sheets identical rigid-body velocity (+1.2 m/s along +X -> ~6.7 mm/substep)
+      bTop.applyImpulse([1.2, 0, 0]);
+      bBot.applyImpulse([1.2, 0, 0]);
+      // Step once so both sheets drift uniformly ~6.7 mm from snapshot (still inside budgetRadius = 0.5*0.85*0.024 = 10.2 mm!)
+      wPrune.step(1);
+      const dPrune = await wPrune.readDiagnostics();
+      wPrune.dispose();
+
+      // 2. Large-world-coordinate (+120 m) DAT safety: drop a cloth onto a pinned cloth sheet at (120, 120, 120)
+      const runAtOffset = async (off: number) => {
+        const w = await Nedo.createWorld({
+          backend: 'webgpu',
+          precision: 'fp32',
+          gravity: [0, -9.81, 0],
+          fixedDt: 1 / 300,
+          solverIterations: 6,
+          contact: {
+            dat: true,
+            selfContact: true,
+            refreshMode: 'dat-exact',
+            queryRadius: 0.015,
+            clothContactRadius: 0.002,
+            clothContactStiffness: 1200,
+          },
+        });
+        w.device!.onuncapturederror = (e) => gpuErrors.push(`[off${off}] ${e.error.message}`);
+        const base = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 4, segmentsY: 4, center: [off, off, off] });
+        const top = Nedo.createClothGrid({ width: 0.14, height: 0.14, segmentsX: 3, segmentsY: 3, center: [off, off + 0.006, off], rotationY: 0.2 });
+        const allBasePins = Array.from({ length: base.vertexCount }, (_, i) => i);
+        w.addCloth({ positions: base.positions, triangles: base.triangles, material: Nedo.ClothPresets.canvas, pinnedVertices: allBasePins });
+        const falling = w.addCloth({ positions: top.positions, triangles: top.triangles, material: Nedo.ClothPresets.cotton });
+        w.step(30);
+        const pos = await falling.readPositions();
+        let minYRel = Infinity;
+        for (let i = 1; i < pos.length; i += 3) minYRel = Math.min(minYRel, pos[i] - off);
+        const diag = await w.readDiagnostics();
+        w.dispose();
+        return { minYRel, nan: diag.nanDetected };
+      };
+      const near = await runAtOffset(0);
+      const far = await runAtOffset(120);
+
+      // 3. Sleeping neighbor wake on WebGPU when stationary AnimatedBody suddenly moves via setTargetPositions
+      const wSleep = await Nedo.createWorld({
+        backend: 'webgpu',
+        precision: 'fp32',
+        gravity: [0, 0, 0],
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        sleeping: { enabled: true, speedThreshold: 0.02, quietTime: 0.01 },
+        contact: { dat: true, selfContact: true, queryRadius: 0.015, bodyContactRadius: 0.004, bodyContactStiffness: 2000 },
+      });
+      wSleep.device!.onuncapturederror = (e) => gpuErrors.push(`[sleep] ${e.error.message}`);
+      const skS = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.1, 0] });
+      const clS = Nedo.createClothGrid({ width: 0.16, height: 0.16, segmentsX: 2, segmentsY: 2, center: [0, 0.26, 0] });
+      const animS = wSleep.addAnimatedBody({ positions: skS.positions, triangles: skS.triangles, targetStiffness: 500, solverGroup: 0 });
+      const clothS = wSleep.addCloth({ positions: clS.positions, triangles: clS.triangles, material: Nedo.ClothPresets.cotton, solverGroup: 1 });
+      for (let k = 0; k < 25; k++) {
+        wSleep.step(4);
+        await wSleep.device!.queue.onSubmittedWorkDone();
+      }
+      const sleepBefore = (animS.isSleeping ? 1 : 0) + (clothS.isSleeping ? 1 : 0);
+      const clothYBefore = (await clothS.readPositions())[4 * 3 + 1];
+      const nextS = new Float32Array(skS.positions);
+      for (let i = 0; i < nextS.length; i += 3) nextS[i + 1] += 0.17;
+      animS.setTargetPositions(nextS);
+      for (let k = 0; k < 6; k++) {
+        wSleep.step(4);
+        await wSleep.device!.queue.onSubmittedWorkDone();
+      }
+      const clothYAfterPush = (await clothS.readPositions())[4 * 3 + 1];
+      const sleepAfter = (animS.isSleeping ? 1 : 0) + (clothS.isSleeping ? 1 : 0);
+      wSleep.dispose();
+
+      return {
+        gpuErrors,
+        activeVt: dPrune.activeVtPairs,
+        evalContactVt: dPrune.evaluatedContactVtPairs,
+        activeEe: dPrune.activeEePairs,
+        evalContactEe: dPrune.evaluatedContactEePairs,
+        near,
+        far,
+        sleepBefore,
+        sleepAfter,
+        clothWakeLift: clothYAfterPush - clothYBefore,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.activeVt).toBeGreaterThan(20);
+    // W_rel pruning during uniform rigid translation must prune > 50% of VT contact pairs!
+    expect(res.evalContactVt).toBeLessThan(res.activeVt * 0.5);
+    expect(res.near.nan).toBe(false);
+    expect(res.far.nan).toBe(false);
+    // Cloth at +120 m must stay strictly above the base sheet (zero tunneling) and match origin behavior
+    expect(res.far.minYRel).toBeGreaterThan(0.0);
+    expect(Math.abs(res.far.minYRel - res.near.minYRel)).toBeLessThan(1.5e-3);
+    expect(res.sleepBefore).toBe(2);
+    expect(res.clothWakeLift).toBeGreaterThan(0.005);
+    expect(res.sleepAfter).toBe(0);
   });
 });

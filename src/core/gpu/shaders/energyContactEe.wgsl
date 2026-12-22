@@ -149,7 +149,7 @@ fn cloth_ee_gradient(@builtin(global_invocation_id) gid: vec3<u32>) {
           + w.z * (pb0 - posMass[b0].xyz)
           + w.w * (pb1 - posMass[b1].xyz);
 
-  let muF = min(vertProps[a0].z, vertProps[b0].z);
+  let muF = select(min(vertProps[a0].z, vertProps[b0].z), min(vertProps[a0].y, vertProps[b0].y), isCross);
   let slipG = friction_grad(rel, normal, muF * load, params.frictionSmooth);
   let force = -load * normal + slipG;
 

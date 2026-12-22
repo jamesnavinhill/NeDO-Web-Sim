@@ -116,6 +116,9 @@ export interface CpuSceneState {
     maxForce: number;
     damping: number;
     enabled?: boolean;
+    dtX?: number;
+    dtY?: number;
+    dtZ?: number;
   }>;
   surfaceAttachments?: Array<{
     v0: number;
@@ -2051,7 +2054,7 @@ export function stepCpuReference(
       }
     }
 
-    // Live surface-triangle attachments -> update backing spring targets
+    // Live surface-triangle attachments -> update backing spring targets + substep target deltas
     if (state.surfaceAttachments) {
       for (let a = 0; a < state.surfaceAttachments.length; a++) {
         const att = state.surfaceAttachments[a];
@@ -2059,6 +2062,7 @@ export function stepCpuReference(
         const sp = state.springs[att.springSlot];
         if (!sp) continue;
         const i0 = att.v0 * 3, i1 = att.v1 * 3, i2 = att.v2 * 3;
+        // Current frame target (candPin)
         const p0x = candidate[i0], p0y = candidate[i0 + 1], p0z = candidate[i0 + 2];
         const p1x = candidate[i1], p1y = candidate[i1 + 1], p1z = candidate[i1 + 2];
         const p2x = candidate[i2], p2y = candidate[i2 + 1], p2z = candidate[i2 + 2];
@@ -2077,6 +2081,29 @@ export function stepCpuReference(
         sp.tx = att.w0 * p0x + att.w1 * p1x + att.w2 * p2x + att.offX * f1x + att.offY * s2x + att.offZ * nx;
         sp.ty = att.w0 * p0y + att.w1 * p1y + att.w2 * p2y + att.offX * f1y + att.offY * s2y + att.offZ * ny;
         sp.tz = att.w0 * p0z + att.w1 * p1z + att.w2 * p2z + att.offX * f1z + att.offY * s2z + att.offZ * nz;
+
+        // Step-start frame target (posMass) for relative-velocity damping
+        const q0x = state.positions[i0], q0y = state.positions[i0 + 1], q0z = state.positions[i0 + 2];
+        const q1x = state.positions[i1], q1y = state.positions[i1 + 1], q1z = state.positions[i1 + 2];
+        const q2x = state.positions[i2], q2y = state.positions[i2 + 1], q2z = state.positions[i2 + 2];
+        const pe1x = q1x - q0x, pe1y = q1y - q0y, pe1z = q1z - q0z;
+        const pl1 = Math.max(Math.hypot(pe1x, pe1y, pe1z), 1e-12);
+        const pf1x = pe1x / pl1, pf1y = pe1y / pl1, pf1z = pe1z / pl1;
+        const pe2x = q2x - q0x, pe2y = q2y - q0y, pe2z = q2z - q0z;
+        const pnrx = pf1y * pe2z - pf1z * pe2y;
+        const pnry = pf1z * pe2x - pf1x * pe2z;
+        const pnrz = pf1x * pe2y - pf1y * pe2x;
+        const pnl = Math.max(Math.hypot(pnrx, pnry, pnrz), 1e-12);
+        const pnx = pnrx / pnl, pny = pnry / pnl, pnz = pnrz / pnl;
+        const ps2x = pny * pf1z - pnz * pf1y;
+        const ps2y = pnz * pf1x - pnx * pf1z;
+        const ps2z = pnx * pf1y - pny * pf1x;
+        const prevTx = att.w0 * q0x + att.w1 * q1x + att.w2 * q2x + att.offX * pf1x + att.offY * ps2x + att.offZ * pnx;
+        const prevTy = att.w0 * q0y + att.w1 * q1y + att.w2 * q2y + att.offX * pf1y + att.offY * ps2y + att.offZ * pny;
+        const prevTz = att.w0 * q0z + att.w1 * q1z + att.w2 * q2z + att.offX * pf1z + att.offY * ps2z + att.offZ * pnz;
+        sp.dtX = sp.tx - prevTx;
+        sp.dtY = sp.ty - prevTy;
+        sp.dtZ = sp.tz - prevTz;
       }
     }
 
@@ -2099,6 +2126,9 @@ export function stepCpuReference(
         sp.damping,
         invDtSpring,
         grad,
+        sp.dtX ?? 0,
+        sp.dtY ?? 0,
+        sp.dtZ ?? 0,
       );
     }
     for (let s = 0; s < state.stitches.length; s++) {
@@ -2126,6 +2156,7 @@ export function stepCpuReference(
         state.contactRadii,
         cfg.bodyContactRadius,
         cfg.bodyContactStiffness,
+        state.frictionCoefs,
       );
     }
     } // end if (runDef) base forces

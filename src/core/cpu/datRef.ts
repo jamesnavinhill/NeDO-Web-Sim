@@ -356,8 +356,10 @@ export function evalSelfContactGradientsCpu(
   contactRadii?: Float32Array,
   bodyRadius = radius,
   bodyStiffness = stiffness,
+  bodyFriction?: Float32Array,
 ): void {
   if (stiffness <= 0 && bodyStiffness <= 0) return;
+  const bFric = bodyFriction ?? clothFriction;
 
   // VT pairs
   for (let pIdx = 0; pIdx < snapshot.vtCount; pIdx++) {
@@ -400,7 +402,9 @@ export function evalSelfContactGradientsCpu(
     const relY = w0 * (py - prev[vId * 3 + 1]) + w1 * (ay - prev[t0 * 3 + 1]) + w2 * (by - prev[t1 * 3 + 1]) + w3 * (cy - prev[t2 * 3 + 1]);
     const relZ = w0 * (pz - prev[vId * 3 + 2]) + w1 * (az - prev[t0 * 3 + 2]) + w2 * (bz - prev[t1 * 3 + 2]) + w3 * (cz - prev[t2 * 3 + 2]);
 
-    const muF = Math.min(clothFriction[vId], clothFriction[t0]);
+    const muF = isCross
+      ? Math.min(bFric[vId], bFric[t0])
+      : Math.min(clothFriction[vId], clothFriction[t0]);
     const fr = evalFrictionWork(relX, relY, relZ, nx, ny, nz, muF * load, frictionSmooth);
     const fx = -load * nx + fr.gx;
     const fy = -load * ny + fr.gy;
@@ -451,7 +455,9 @@ export function evalSelfContactGradientsCpu(
     const relY = w0 * (pa0y - prev[a0 * 3 + 1]) + w1 * (pa1y - prev[a1 * 3 + 1]) + w2 * (pb0y - prev[b0 * 3 + 1]) + w3 * (pb1y - prev[b1 * 3 + 1]);
     const relZ = w0 * (pa0z - prev[a0 * 3 + 2]) + w1 * (pa1z - prev[a1 * 3 + 2]) + w2 * (pb0z - prev[b0 * 3 + 2]) + w3 * (pb1z - prev[b1 * 3 + 2]);
 
-    const muF = Math.min(clothFriction[a0], clothFriction[b0]);
+    const muF = isCross
+      ? Math.min(bFric[a0], bFric[b0])
+      : Math.min(clothFriction[a0], clothFriction[b0]);
     const fr = evalFrictionWork(relX, relY, relZ, nx, ny, nz, muF * load, frictionSmooth);
     const fx = -load * nx + fr.gx;
     const fy = -load * ny + fr.gy;

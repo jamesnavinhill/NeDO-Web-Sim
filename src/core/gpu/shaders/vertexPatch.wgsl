@@ -85,3 +85,18 @@ fn apply_range_flags(@builtin(global_invocation_id) gid: vec3<u32>) {
   let flags = (bitcast<u32>(candPin[v].w) & (~params.arg2)) | params.arg3;
   candPin[v].w = bitcast<f32>(flags);
 }
+
+@compute @workgroup_size(64)
+fn apply_range_mass_scale(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.count) { return; }
+
+  let v = params.start + i;
+  let m = posMass[v].w * params.dv.x;
+  // Clamp animated-body negative target-stiffness sentinel so it stays strictly < 0
+  if (params.arg2 != 0u) {
+    posMass[v].w = min(m, -1e-20);
+  } else {
+    posMass[v].w = m;
+  }
+}

@@ -130,6 +130,7 @@ export interface CorePipelines {
   pApplyVertexPatches: GPUComputePipeline;
   pApplyRangeImpulse: GPUComputePipeline;
   pApplyRangeFlags: GPUComputePipeline;
+  pApplyRangeMassScale: GPUComputePipeline;
   pReduceBodyAabbs: GPUComputePipeline;
   pCullBodyBroadphase: GPUComputePipeline;
   pApplyBroadphaseWake: GPUComputePipeline;
@@ -251,11 +252,10 @@ export interface RigidPipelines {
   pNnUpdate: GPUComputePipeline;
   pNnScale: GPUComputePipeline;
   pApplyCheck: GPUComputePipeline;
+  pApplyCheckSnapshot: GPUComputePipeline;
   pCommitHistory: GPUComputePipeline;
   pApplyCommitSingleWg: GPUComputePipeline;
   pProjectMimics: GPUComputePipeline;
-  pMimicSnapshotBefore: GPUComputePipeline;
-  pMimicSnapshotProposed: GPUComputePipeline;
   pMimicMeasureApplied: GPUComputePipeline;
   pFinalize: GPUComputePipeline;
 }
@@ -418,6 +418,7 @@ export async function getCorePipelinesAsync(
       pApplyVertexPatches,
       pApplyRangeImpulse,
       pApplyRangeFlags,
+      pApplyRangeMassScale,
       pReduceBodyAabbs,
       pCullBodyBroadphase,
       pApplyBroadphaseWake,
@@ -446,6 +447,7 @@ export async function getCorePipelinesAsync(
       mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_vertex_patches', patchLayout.pl),
       mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_range_impulse', patchLayout.pl),
       mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_range_flags', patchLayout.pl),
+      mkAsync(device, entry, 'vertexPatch', vertexPatchWgsl, 'apply_range_mass_scale', patchLayout.pl),
       mkAsync(device, entry, 'bodyAabbReduce', bodyAabbReduceWgsl, 'reduce_body_aabbs'),
       mkAsync(device, entry, 'bodyBroadphaseCull', bodyBroadphaseCullWgsl, 'cull_body_broadphase'),
       mkAsync(device, entry, 'bodyBroadphaseWake', bodyBroadphaseWakeWgsl, 'apply_broadphase_wake'),
@@ -481,6 +483,7 @@ export async function getCorePipelinesAsync(
       pApplyVertexPatches,
       pApplyRangeImpulse,
       pApplyRangeFlags,
+      pApplyRangeMassScale,
       pReduceBodyAabbs,
       pCullBodyBroadphase,
       pApplyBroadphaseWake,
@@ -1031,11 +1034,10 @@ export function getRigidPipelinesSync(
     pNnUpdate: mkSync(device, entry, updLabel, updCode, 'rigid_nn_update'),
     pNnScale: mkSync(device, entry, sclLabel, sclCode, 'rigid_nn_scale'),
     pApplyCheck: mkSync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_and_check'),
+    pApplyCheckSnapshot: mkSync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_check_snapshot'),
     pCommitHistory: mkSync(device, entry, 'rigidCommit', rigidCommitWgsl, 'rigid_commit_history'),
     pApplyCommitSingleWg: mkSync(device, entry, 'rigidApplyCommitSingleWg', rigidApplyCommitSingleWgWgsl, 'rigid_apply_commit_single_wg'),
     pProjectMimics: mkSync(device, entry, 'rigidMimicProject', rigidMimicProjectWgsl, 'rigid_project_mimics'),
-    pMimicSnapshotBefore: mkSync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_snapshot_before', mmLayout.pl),
-    pMimicSnapshotProposed: mkSync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_snapshot_proposed', mmLayout.pl),
     pMimicMeasureApplied: mkSync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_measure_applied', mmLayout.pl),
     pFinalize: mkSync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
   };
@@ -1109,11 +1111,10 @@ export async function getRigidPipelinesAsync(
       pNnUpdate,
       pNnScale,
       pApplyCheck,
+      pApplyCheckSnapshot,
       pCommitHistory,
       pApplyCommitSingleWg,
       pProjectMimics,
-      pMimicSnapshotBefore,
-      pMimicSnapshotProposed,
       pMimicMeasureApplied,
       pFinalize,
     ] = await Promise.all([
@@ -1145,11 +1146,10 @@ export async function getRigidPipelinesAsync(
       mkAsync(device, entry, updLabel, updCode, 'rigid_nn_update'),
       mkAsync(device, entry, sclLabel, sclCode, 'rigid_nn_scale'),
       mkAsync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_and_check'),
+      mkAsync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_check_snapshot'),
       mkAsync(device, entry, 'rigidCommit', rigidCommitWgsl, 'rigid_commit_history'),
       mkAsync(device, entry, 'rigidApplyCommitSingleWg', rigidApplyCommitSingleWgWgsl, 'rigid_apply_commit_single_wg'),
       mkAsync(device, entry, 'rigidMimicProject', rigidMimicProjectWgsl, 'rigid_project_mimics'),
-      mkAsync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_snapshot_before', mmLayout.pl),
-      mkAsync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_snapshot_proposed', mmLayout.pl),
       mkAsync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_measure_applied', mmLayout.pl),
       mkAsync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
     ]);
@@ -1184,11 +1184,10 @@ export async function getRigidPipelinesAsync(
       pNnUpdate,
       pNnScale,
       pApplyCheck,
+      pApplyCheckSnapshot,
       pCommitHistory,
       pApplyCommitSingleWg,
       pProjectMimics,
-      pMimicSnapshotBefore,
-      pMimicSnapshotProposed,
       pMimicMeasureApplied,
       pFinalize,
     };

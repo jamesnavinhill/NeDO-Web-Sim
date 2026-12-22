@@ -10,12 +10,13 @@ struct ConstraintParams {
   _pad1: u32,
 }
 
-// 64-byte spring record supporting 1-to-4 weighted vertices (single, triangle, tet, or patch grab)
+// 80-byte spring record supporting 1-to-4 weighted vertices (single, triangle, tet, or patch grab)
 struct SpringRecord {
-  targetAndK: vec4<f32>,  // xyz = target, w = stiffness (N/m)
-  verts: vec4<u32>,       // up to 4 global vertex IDs
-  weights: vec4<f32>,     // normalized weights summing to 1 (unused slots = 0)
-  extra: vec4<f32>,       // x = maxForce (N, 0 = uncapped), y = damping (N*s/m), z = enabled (>0.5), w = 0
+  targetAndK: vec4<f32>,   // xyz = target, w = stiffness (N/m)
+  verts: vec4<u32>,        // up to 4 global vertex IDs
+  weights: vec4<f32>,      // normalized weights summing to 1 (unused slots = 0)
+  extra: vec4<f32>,        // x = maxForce (N, 0 = uncapped), y = damping (N*s/m), z = enabled (>0.5), w = 0
+  targetDelta: vec4<f32>,  // xyz = tgtCurr - tgtPrev (for relative-velocity damping on moving surface attachments), w = 0
 }
 
 // 32-byte stitch record
@@ -79,10 +80,10 @@ fn eval_constraints(@builtin(global_invocation_id) gid: vec3<u32>) {
       let gap = p - sp.targetAndK.xyz;
       var f = sp.targetAndK.w * gap;
 
-      // Optional velocity damping opposing anchor motion: +damping * (p - pPrev) / dt
+      // Optional velocity damping opposing relative anchor slip: +damping * ((p - pPrev) - targetDelta) / dt
       let damp = sp.extra.y;
       if (damp > 0.0) {
-        f = f + (damp * cParams.invDt) * (p - pPrev);
+        f = f + (damp * cParams.invDt) * ((p - pPrev) - sp.targetDelta.xyz);
       }
 
       // Optional smooth force magnitude cap (Newtons)

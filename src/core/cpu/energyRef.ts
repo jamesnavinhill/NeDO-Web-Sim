@@ -512,6 +512,9 @@ export function evalWeightedSpring(
   damping = 0,
   invDt = 0,
   gradOut?: Float32Array,
+  targetDeltaX = 0,
+  targetDeltaY = 0,
+  targetDeltaZ = 0,
 ): number {
   let px = 0, py = 0, pz = 0;
   let ppx = 0, ppy = 0, ppz = 0;
@@ -536,9 +539,9 @@ export function evalWeightedSpring(
   let fz = stiffness * dz;
   if (prevPos && damping > 0 && invDt > 0) {
     const scale = damping * invDt;
-    fx += scale * (px - ppx);
-    fy += scale * (py - ppy);
-    fz += scale * (pz - ppz);
+    fx += scale * (px - ppx - targetDeltaX);
+    fy += scale * (py - ppy - targetDeltaY);
+    fz += scale * (pz - ppz - targetDeltaZ);
   }
   if (maxForce > 0) {
     const fLen = Math.hypot(fx, fy, fz);

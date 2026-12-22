@@ -171,6 +171,7 @@ interface RigidTopologyResources {
   bgNnUpdate: GPUBindGroup;
   bgNnScale: GPUBindGroup;
   bgApplyCheck: GPUBindGroup;
+  bgApplyCheckSnapshot: GPUBindGroup | null;
   bgCommitHistory: GPUBindGroup;
   bgApplyCommitSingleWg: GPUBindGroup;
   bgProjectMimics: GPUBindGroup | null;
@@ -770,6 +771,20 @@ export class RigidGpuPipeline {
         bodyPose,
         groupState,
       ]),
+      bgApplyCheckSnapshot:
+        M > 0 && bodyPoseBefore && bodyPoseProposed
+          ? mkBg(p.pApplyCheckSnapshot, [
+              this.uApply,
+              histRot,
+              bodyMassProps,
+              gradBody,
+              dirProp,
+              bodyPose,
+              groupState,
+              bodyPoseBefore,
+              bodyPoseProposed,
+            ])
+          : null,
       bgCommitHistory: mkBg(p.pCommitHistory, [
         this.uApply,
         bodyMassProps,
@@ -799,6 +814,7 @@ export class RigidGpuPipeline {
               bodyPoseRest,
               bodyMassProps,
               bodyPose,
+              groupState,
             ])
           : null,
       bgMimicMeasure:
@@ -1595,17 +1611,9 @@ export class RigidGpuPipeline {
     pass.setBindGroup(0, t.bgNnScale);
     pass.dispatchWorkgroups(t.numGroups);
 
-    if (t.numMimics > 0 && t.bgProjectMimics && t.bgMimicMeasure) {
-      pass.setPipeline(this.pipes.pMimicSnapshotBefore);
-      pass.setBindGroup(0, t.bgMimicMeasure);
-      pass.dispatchWorkgroups(wgBodies);
-
-      pass.setPipeline(this.pipes.pApplyCheck);
-      pass.setBindGroup(0, t.bgApplyCheck);
-      pass.dispatchWorkgroups(wgBodies);
-
-      pass.setPipeline(this.pipes.pMimicSnapshotProposed);
-      pass.setBindGroup(0, t.bgMimicMeasure);
+    if (t.numMimics > 0 && t.bgApplyCheckSnapshot && t.bgProjectMimics && t.bgMimicMeasure) {
+      pass.setPipeline(this.pipes.pApplyCheckSnapshot);
+      pass.setBindGroup(0, t.bgApplyCheckSnapshot);
       pass.dispatchWorkgroups(wgBodies);
 
       pass.setPipeline(this.pipes.pProjectMimics);

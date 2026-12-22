@@ -1,7 +1,8 @@
 // GPU per-body AABB reduction (1 workgroup of 128 threads per body).
-// Computes tight world AABB covering posMass (plus posMass + velCurr * dt and driven pinTargets
-// for active bodies) and packs live body state flags + collisionFilter into bodyAabbs[b*2+0..1].w.
-// Storage buffers: 7 (<= 8 WebGPU baseline limit).
+// Computes tight world AABB covering posMass (plus posMass + velCurr * dt, driven pinTargets,
+// and animated body targets for active bodies) and packs live body state flags + collisionFilter
+// into bodyAabbs[b*2+0..1].w.
+// Storage buffers: 8 (<= 8 WebGPU baseline limit).
 
 struct BroadphaseParams {
   numBodies: u32,
@@ -27,6 +28,7 @@ const META_ANIMATED: u32 = 8u;
 @group(0) @binding(5) var<storage, read_write> bodyAabbs: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> refreshFlag: array<u32>; // [1]=anyNeedsHash reset each substep
 @group(0) @binding(7) var<storage, read> pinTargets: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> animNextTarget: array<vec4<f32>>;
 
 var<workgroup> smMin: array<vec3<f32>, 128>;
 var<workgroup> smMax: array<vec3<f32>, 128>;
@@ -54,13 +56,19 @@ fn reduce_body_aabbs(
       let dt = params.dt;
       for (var i = lane; i < vCnt; i = i + 128u) {
         let gv = vOff + i;
-        let p = posMass[gv].xyz;
+        let pm = posMass[gv];
+        let p = pm.xyz;
         if (p.x == p.x && p.y == p.y && p.z == p.z && abs(p.x) < 1e30 && abs(p.y) < 1e30 && abs(p.z) < 1e30) {
           lo = min(lo, p);
           hi = max(hi, p);
           if (!isInactive) {
             let vFlags = bitcast<u32>(candPin[gv].w);
-            let pNext = select(p + velCurr[gv].xyz * dt, pinTargets[gv].xyz, (vFlags & 1u) != 0u);
+            var pNext = p + velCurr[gv].xyz * dt;
+            if ((vFlags & 1u) != 0u) {
+              pNext = pinTargets[gv].xyz;
+            } else if (pm.w < 0.0) {
+              pNext = animNextTarget[gv].xyz;
+            }
             if (pNext.x == pNext.x && pNext.y == pNext.y && pNext.z == pNext.z &&
                 abs(pNext.x) < 1e30 && abs(pNext.y) < 1e30 && abs(pNext.z) < 1e30) {
               lo = min(lo, pNext);

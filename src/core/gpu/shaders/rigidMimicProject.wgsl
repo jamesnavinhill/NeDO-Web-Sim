@@ -1,6 +1,7 @@
 // Post-update Gauss-Seidel mimic joint projection for REVOLUTE and PRISMATIC joints.
-// Enforces q_follower = multiplier * q_leader + offset using exact mass/inertia-weighted projection.
-// Storage buffers: 6 (<= 8 WebGPU baseline limit).
+// Enforces q_follower = multiplier * q_leader + offset using exact mass/inertia-weighted projection,
+// skipping any mimic coupled to a non-finite/rejected optimizer group.
+// Storage buffers: 7 (<= 8 WebGPU baseline limit).
 // SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers (upstream algorithms)
 // SPDX-License-Identifier: Apache-2.0
 
@@ -18,8 +19,20 @@ struct MimicParams {
 @group(0) @binding(4) var<storage, read> bodyPoseRest: array<vec4<f32>>; // B * 2
 @group(0) @binding(5) var<storage, read> bodyMassProps: array<vec4<f32>>; // B * 7
 @group(0) @binding(6) var<storage, read_write> bodyPose: array<vec4<f32>>; // B * 2
+@group(0) @binding(7) var<storage, read> rigidGroupState: array<vec4<f32>>; // G * 2
 
 const TWO_PI: f32 = 6.283185307179586;
+
+fn is_finite_f32(x: f32) -> bool {
+  return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn is_bad_group(idx: i32) -> bool {
+  if (idx < 0) { return false; }
+  let flags = bitcast<u32>(bodyMassProps[u32(idx) * 7u + 2u].w);
+  let g = (flags >> 16u) & 0x7fffu;
+  return bitcast<u32>(rigidGroupState[g * 2u + 1u].w) != 0u;
+}
 
 fn quat_conj(q: vec4<f32>) -> vec4<f32> {
   return vec4<f32>(-q.xyz, q.w);
@@ -150,6 +163,9 @@ fn rigid_project_mimics() {
     let fChild = bitcast<i32>(fm0.w);
     let lParent = bitcast<i32>(lm0.z);
     let lChild = bitcast<i32>(lm0.w);
+    if (is_bad_group(fParent) || is_bad_group(fChild) || is_bad_group(lParent) || is_bad_group(lChild)) {
+      continue;
+    }
 
     // Accumulate up to 4 unique dynamic body Jacobians
     var bIds = array<i32, 4>(-1, -1, -1, -1);
@@ -177,7 +193,7 @@ fn rigid_project_mimics() {
       continue;
     }
 
-    if (abs(C) <= 1e-12) { continue; }
+    if (!is_finite_f32(C) || abs(C) <= 1e-12) { continue; }
 
     let candBodies = array<i32, 4>(fChild, fParent, lChild, lParent);
     let candVecs = array<vec3<f32>, 4>(aF, -aF, -mult * aL, mult * aL);

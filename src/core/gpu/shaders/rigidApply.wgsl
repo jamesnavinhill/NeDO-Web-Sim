@@ -1,6 +1,9 @@
 // NeDORigid Stage 4a: compute world-frame proposed step, filter non-finite/kinematic rows,
 // apply pose update to bodyPose, and flag groups with non-finite values.
-// Storage buffers: 6 (<= 8 WebGPU baseline limit).
+// Entry points:
+// - rigid_apply_and_check: 6 storage buffers (standard path)
+// - rigid_apply_check_snapshot: 8 storage buffers (fused before+apply+proposed snapshot for mimic joints)
+// Storage buffers: <= 8 WebGPU baseline limit.
 
 struct RigidApplyParams {
   numBodies: u32,
@@ -16,6 +19,8 @@ struct RigidApplyParams {
 @group(0) @binding(4) var<storage, read_write> rigidDirProp: array<f32>; // B * 12
 @group(0) @binding(5) var<storage, read_write> bodyPose: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> rigidGroupState: array<vec4<f32>>; // G * 2
+@group(0) @binding(7) var<storage, read_write> bodyPoseBefore: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> bodyPoseProposed: array<vec4<f32>>;
 
 fn is_finite_f32(x: f32) -> bool {
   return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
@@ -41,11 +46,7 @@ fn quat_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
   return v + q.w * t + cross(q.xyz, t);
 }
 
-@compute @workgroup_size(64)
-fn rigid_apply_and_check(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let b = gid.x;
-  if (b >= params.numBodies) { return; }
-
+fn apply_body_step(b: u32) {
   let flags = bitcast<u32>(bodyMassProps[b * 7u + 2u].w);
   let isKin = (flags & 1u) != 0u;
   let g = (flags >> 16u) & 0x7fffu;
@@ -112,4 +113,22 @@ fn rigid_apply_and_check(@builtin(global_invocation_id) gid: vec3<u32>) {
   let posNew = comNew - quat_rot(rotNew, com);
   bodyPose[b * 2u] = vec4<f32>(posNew, 0.0);
   bodyPose[b * 2u + 1u] = rotNew;
+}
+
+@compute @workgroup_size(64)
+fn rigid_apply_and_check(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let b = gid.x;
+  if (b >= params.numBodies) { return; }
+  apply_body_step(b);
+}
+
+@compute @workgroup_size(64)
+fn rigid_apply_check_snapshot(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let b = gid.x;
+  if (b >= params.numBodies) { return; }
+  bodyPoseBefore[b * 2u] = bodyPose[b * 2u];
+  bodyPoseBefore[b * 2u + 1u] = bodyPose[b * 2u + 1u];
+  apply_body_step(b);
+  bodyPoseProposed[b * 2u] = bodyPose[b * 2u];
+  bodyPoseProposed[b * 2u + 1u] = bodyPose[b * 2u + 1u];
 }
