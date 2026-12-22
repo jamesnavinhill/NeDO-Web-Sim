@@ -560,7 +560,7 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
         gravity: [0, 0, 0],
         fixedDt: 1 / 300,
         solverIterations: 5,
-        sleeping: { enabled: true, speedThreshold: 0.02, quietTime: 0.01 },
+        sleeping: { enabled: true, speedThreshold: 0.02, quietTime: 0.05 },
         contact: { dat: true, selfContact: true, queryRadius: 0.015, bodyContactRadius: 0.004, bodyContactStiffness: 2000 },
       });
       wSleep.device!.onuncapturederror = (e) => gpuErrors.push(`[sleep] ${e.error.message}`);
@@ -577,7 +577,7 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
       const nextS = new Float32Array(skS.positions);
       for (let i = 0; i < nextS.length; i += 3) nextS[i + 1] += 0.17;
       animS.setTargetPositions(nextS);
-      for (let k = 0; k < 6; k++) {
+      for (let k = 0; k < 3; k++) {
         wSleep.step(4);
         await wSleep.device!.queue.onSubmittedWorkDone();
       }

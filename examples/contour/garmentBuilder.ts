@@ -219,27 +219,25 @@ export function buildFittedGarment(
   style: GarmentStyle,
   scene: THREE.Scene,
 ): FittedGarmentData {
-  const fPos = figure.fullBodyPositions;
-  const fTris = figure.fullBodyTriangles;
-  const fVertCount = fPos.length / 3;
-  const fTriCount = fTris.length / 3;
-
   const tPos = figure.initialPositions;
   const tTris = figure.triangles;
+  const tVertCount = tPos.length / 3;
   const tTriCount = tTris.length / 3;
 
-  // Full mid-thigh fitted sheath dress dimensions in world space (100% covered by deformable AnimatedBody!):
-  //   yLo = 0.735 m (clean mid-thigh hem, ~5.5 cm above lower deformable thigh boundary at 0.68 m!)
+  // Full mid-thigh fitted sheath dress dimensions in world space (100% covered by refined deformable AnimatedBody!):
+  //   yLo = 0.735 m (clean mid-thigh hem, ~13 cm above lower deformable thigh knee seam at 0.605 m!)
   //   yHi = 1.404 m (high modest architectural square neckline, with 100% free simulated straps over shoulders!)
   const isDress = style === 'dress';
   const Y_LO = 0.735;
   const Y_HI = 1.404;
-  const N_RING = 44;
-  const N_ROWS = 22;
-  const CLEARANCE = 0.0074; // 7.4 mm penetration-free initial clearance (> 6.0 mm body contact radius)
+  const N_RING = 48;
+  const N_ROWS = 34;
+  // Tight 2.8 mm initial non-overlapping spawn clearance (+ exact triangle separation guard below)
+  // so cloth settles directly flush (~1.2 mm) onto the skin with ZERO hover gap and ZERO step-0 overlap!
+  const CLEARANCE = 0.0028;
   const MAX_CINCH = isDress ? 0.87 : 0.80; // 13% structured sheath cinch / 20% high-compression waist corset dress
 
-  // Precompute deformable body triangle bounds (covers thighs, torso, bust, chest, back, AND both shoulders!)
+  // Precompute refined deformable body triangle bounds (covers thighs, torso, bust, chest, back, AND both shoulders!)
   const dTriMinX = new Float32Array(tTriCount);
   const dTriMaxX = new Float32Array(tTriCount);
   const dTriMinY = new Float32Array(tTriCount);
@@ -258,25 +256,14 @@ export function buildFittedGarment(
     dTriMaxZ[t] = Math.max(tPos[a + 2], tPos[b + 2], tPos[c + 2]);
   }
 
-  // Also precompute full-body triangle bounds for fast horizontal raycasts
-  const triMinY = new Float32Array(fTriCount);
-  const triMaxY = new Float32Array(fTriCount);
-  for (let t = 0; t < fTriCount; t++) {
-    const a = fTris[t * 3] * 3;
-    const b = fTris[t * 3 + 1] * 3;
-    const c = fTris[t * 3 + 2] * 3;
-    triMinY[t] = Math.min(fPos[a + 1], fPos[b + 1], fPos[c + 1]);
-    triMaxY[t] = Math.max(fPos[a + 1], fPos[b + 1], fPos[c + 1]);
-  }
-
   const centerAtY = (y: number): [number, number] => {
     let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
     let cnt = 0;
-    for (let i = 0; i < fVertCount; i++) {
-      const py = fPos[i * 3 + 1];
+    for (let i = 0; i < tVertCount; i++) {
+      const py = tPos[i * 3 + 1];
       if (Math.abs(py - y) <= 0.022) {
-        const px = fPos[i * 3];
-        const pz = fPos[i * 3 + 2];
+        const px = tPos[i * 3];
+        const pz = tPos[i * 3 + 2];
         if (Math.abs(px) > 0.24) continue;
         if (px < minX) minX = px;
         if (px > maxX) maxX = px;
@@ -288,18 +275,19 @@ export function buildFittedGarment(
     return cnt > 0 ? [0.5 * (minX + maxX), 0.5 * (minZ + maxZ)] : [-0.003, -0.04];
   };
 
+  /** Exact horizontal raycast directly against the PN-refined deformable body triangles (1:1 surface match!). */
   const sampleHorizontalRadius = (cx: number, y: number, cz: number, dx: number, dz: number): number => {
     let maxR = -1;
-    for (let t = 0; t < fTriCount; t++) {
-      if (y < triMinY[t] - 1e-4 || y > triMaxY[t] + 1e-4) continue;
-      const i0 = fTris[t * 3] * 3;
-      const i1 = fTris[t * 3 + 1] * 3;
-      const i2 = fTris[t * 3 + 2] * 3;
+    for (let t = 0; t < tTriCount; t++) {
+      if (y < dTriMinY[t] - 1e-4 || y > dTriMaxY[t] + 1e-4) continue;
+      const i0 = tTris[t * 3] * 3;
+      const i1 = tTris[t * 3 + 1] * 3;
+      const i2 = tTris[t * 3 + 2] * 3;
       const hit = rayTriangleHit(
         cx, y, cz, dx, 0, dz,
-        fPos[i0], fPos[i0 + 1], fPos[i0 + 2],
-        fPos[i1], fPos[i1 + 1], fPos[i1 + 2],
-        fPos[i2], fPos[i2 + 1], fPos[i2 + 2],
+        tPos[i0], tPos[i0 + 1], tPos[i0 + 2],
+        tPos[i1], tPos[i1 + 1], tPos[i1 + 2],
+        tPos[i2], tPos[i2 + 1], tPos[i2 + 2],
       );
       if (hit > maxR) maxR = hit;
     }
@@ -362,11 +350,13 @@ export function buildFittedGarment(
       const sx = Math.sin(th);
       const sz = Math.cos(th);
 
-      // Multi-height max sample prevents any slope grazing
+      // Multi-height max sample covering the full inter-row span prevents convex bust/thigh peak grazing
       const r0 = sampleHorizontalRadius(cxRow, y, czRow, sx, sz);
-      const rUp = sampleHorizontalRadius(cxRow, y + 0.005, czRow, sx, sz);
-      const rDn = sampleHorizontalRadius(cxRow, y - 0.005, czRow, sx, sz);
-      rawR[k] = Math.max(r0, rUp, rDn);
+      const rUp1 = sampleHorizontalRadius(cxRow, y + 0.006, czRow, sx, sz);
+      const rDn1 = sampleHorizontalRadius(cxRow, y - 0.006, czRow, sx, sz);
+      const rUp2 = sampleHorizontalRadius(cxRow, y + 0.011, czRow, sx, sz);
+      const rDn2 = sampleHorizontalRadius(cxRow, y - 0.011, czRow, sx, sz);
+      rawR[k] = Math.max(r0, rUp1, rDn1, rUp2, rDn2);
     }
 
     // Fill any ray miss across the inner-thigh gap before convex-hull bridging
@@ -405,17 +395,14 @@ export function buildFittedGarment(
     }
 
     // Tailored dress rest profile:
-    //  - Mid-thigh skirt (y < 0.94 m): sleek fitted pencil/sheath drape (~1.015 ease + 4 mm flare -> zero saddlebag bulge & zero thigh clipping!)
-    //  - Hips (y ~ 0.96..1.04 m): smooth hourglass contour (0.965 ease)
+    //  - Mid-thigh skirt (y < 0.94 m): sleek tailored thigh-hugging sheath (0.985 ease, zero boxy flare -> touches skin flush!)
+    //  - Hips (y ~ 0.96..1.04 m): smooth hourglass contour (0.968 ease)
     //  - Natural waist & lower ribs (y ~ 1.12..1.30 m): sculpted waist cinch (0.87 / 0.80) visibly hugging soft tissue!
     //  - Bust neckline (y ~ 1.36..1.404 m): supportive structured fit (0.968 ease)
     const waistBell = Math.exp(-Math.pow((yBase - 1.20) / 0.145, 2));
     const skirtFactor = Math.max(0, Math.min(1, (0.95 - yBase) / 0.16));
-    const baseEase = 0.968 + 0.047 * skirtFactor; // 0.968 torso -> 1.015 sleek mid-thigh sheath
+    const baseEase = 0.968 + 0.017 * skirtFactor; // 0.968 torso -> 0.985 flush thigh-hugging sheath
     const rowCinch = baseEase - (baseEase - MAX_CINCH) * waistBell;
-
-    // Subtle sleek ease at lower mid-thigh hem so both thighs stay 100% covered without boxy flare
-    const hemFlare = skirtFactor * 0.004;
 
     for (let k = 0; k < N_RING; k++) {
       const idx = r * N_RING + k;
@@ -423,10 +410,10 @@ export function buildFittedGarment(
       const sx = Math.sin(th);
       const sz = Math.cos(th);
       const rad = smoothR[k];
-      const initR = rad + CLEARANCE + hemFlare;
-      const restR = rad * rowCinch + hemFlare;
+      const initR = rad + CLEARANCE;
+      const restR = rad * rowCinch;
 
-      const [ix, iy, iz] = pushOutsideColliders(cxRow + sx * initR, rowY[k], czRow + sz * initR, 0.0080);
+      const [ix, iy, iz] = pushOutsideColliders(cxRow + sx * initR, rowY[k], czRow + sz * initR, 0.0030);
       initPosList[idx * 3] = ix;
       initPosList[idx * 3 + 1] = iy;
       initPosList[idx * 3 + 2] = iz;
@@ -462,7 +449,7 @@ export function buildFittedGarment(
   // of the real deformable shoulder mesh (`figure.initialPositions`) and rest/slide/indent purely via physics!
   const topRowBase = (N_ROWS - 1) * N_RING;
   const STRAP_COLS = 3; // 2 quads wide (~2.4 cm tailored woven strap)
-  const STRAP_SEGS = 12; // 12 smooth segments from front bust -> collarbone -> trapezius crest -> scapula back
+  const STRAP_SEGS = 14; // 14 smooth segments from front bust -> collarbone -> trapezius crest -> scapula back
 
   const findNeckSpan = (targetX: number, wantFront: boolean): number[] => {
     let bestK = 0;
@@ -570,15 +557,15 @@ export function buildFittedGarment(
         const px = xs[s];
         const py = pivY + dy * smR[s];
         const pz = pivZ + dz * smR[s];
-        const [cxP, cyP, czP] = pushOutsideColliders(px, py, pz, 0.0080);
+        const [cxP, cyP, czP] = pushOutsideColliders(px, py, pz, 0.0030);
         ax.push(cxP);
         ay.push(cyP);
         az.push(czP);
 
-        // Snug tailored rest arch (~95.5% radial ease over the shoulder crest) so 100% unpinned straps
-        // hug smoothly flush onto the real deformable shoulders under gravity with ZERO floating gap!
-        const snug = 1.0 - 0.045 * Math.sin(Math.PI * u);
-        const rRest = Math.max(0.04, (smR[s] - CLEARANCE * 0.55) * snug);
+        // Snug tailored rest arch (~96% radial ease over the shoulder crest) so 100% unpinned straps
+        // hug directly flush onto the real deformable shoulders under gravity with ZERO floating gap!
+        const snug = 1.0 - 0.036 * Math.sin(Math.PI * u);
+        const rRest = Math.max(0.04, (smR[s] - CLEARANCE * 0.70) * snug);
         const rX = frx * (1 - u) + brx * u - Math.sin(Math.PI * u) * 0.004 * side;
         const rPivY = Math.min(fry, bry) - 0.025;
         const rPivZ = 0.5 * (frz + brz);
@@ -633,6 +620,96 @@ export function buildFittedGarment(
   const restPositions = Float32Array.from(restPosList);
   const uvs = Float32Array.from(uvList);
   const triangles = Uint32Array.from(tris);
+
+  // Exact zero-intersection initial spawn guard:
+  // Even at tight ~2 mm skin-flush clearance, convex peaks (bust apex, upper thigh, shoulder crest)
+  // can dip slightly closer than 2 mm to a cloth triangle's interior or edge midpoint. Push only those
+  // local cloth vertices gently outward along the body surface normal until 100% of cloth triangles
+  // have >= 2.2 mm clearance and ZERO initial intersections (giving DAT clean separation from substep 0!).
+  {
+    const bNorm = new Float32Array(tTriCount * 3);
+    for (let bt = 0; bt < tTriCount; bt++) {
+      const a = tTris[bt * 3] * 3, b = tTris[bt * 3 + 1] * 3, c = tTris[bt * 3 + 2] * 3;
+      const abx = tPos[b] - tPos[a], aby = tPos[b + 1] - tPos[a + 1], abz = tPos[b + 2] - tPos[a + 2];
+      const acx = tPos[c] - tPos[a], acy = tPos[c + 1] - tPos[a + 1], acz = tPos[c + 2] - tPos[a + 2];
+      const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+      const inv = 1 / Math.max(Math.hypot(nx, ny, nz), 1e-12);
+      bNorm[bt * 3] = nx * inv; bNorm[bt * 3 + 1] = ny * inv; bNorm[bt * 3 + 2] = nz * inv;
+    }
+    const segHitsTri = (
+      ox: number, oy: number, oz: number, ex: number, ey: number, ez: number,
+      ax: number, ay: number, az: number, bx: number, by: number, bz: number, cx: number, cy: number, cz: number,
+    ): boolean => {
+      const dx = ex - ox, dy = ey - oy, dz = ez - oz;
+      const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+      const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+      const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+      const det = e1x * px + e1y * py + e1z * pz;
+      if (Math.abs(det) < 1e-12) return false;
+      const inv = 1 / det;
+      const tx = ox - ax, ty = oy - ay, tz = oz - az;
+      const u = (tx * px + ty * py + tz * pz) * inv;
+      if (u < -1e-4 || u > 1 + 1e-4) return false;
+      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) * inv;
+      if (v < -1e-4 || u + v > 1 + 1e-4) return false;
+      const tHit = (e2x * qx + e2y * qy + e2z * qz) * inv;
+      return tHit > -1e-4 && tHit < 1 + 1e-4;
+    };
+    const gTriCount = triangles.length / 3;
+    const minPad = 0.0020; // 2.0 mm spawn clearance guard
+    const pushX = new Float32Array(totalVerts);
+    const pushY = new Float32Array(totalVerts);
+    const pushZ = new Float32Array(totalVerts);
+    const pushW = new Float32Array(totalVerts);
+    for (let iter = 0; iter < 8; iter++) {
+      pushX.fill(0); pushY.fill(0); pushZ.fill(0); pushW.fill(0);
+      let hits = 0;
+      for (let gt = 0; gt < gTriCount; gt++) {
+        const va = triangles[gt * 3], vb = triangles[gt * 3 + 1], vc = triangles[gt * 3 + 2];
+        const a3 = va * 3, b3 = vb * 3, c3 = vc * 3;
+        const gMinX = Math.min(initialPositions[a3], initialPositions[b3], initialPositions[c3]) - minPad;
+        const gMaxX = Math.max(initialPositions[a3], initialPositions[b3], initialPositions[c3]) + minPad;
+        const gMinY = Math.min(initialPositions[a3 + 1], initialPositions[b3 + 1], initialPositions[c3 + 1]) - minPad;
+        const gMaxY = Math.max(initialPositions[a3 + 1], initialPositions[b3 + 1], initialPositions[c3 + 1]) + minPad;
+        const gMinZ = Math.min(initialPositions[a3 + 2], initialPositions[b3 + 2], initialPositions[c3 + 2]) - minPad;
+        const gMaxZ = Math.max(initialPositions[a3 + 2], initialPositions[b3 + 2], initialPositions[c3 + 2]) + minPad;
+
+        for (let bt = 0; bt < tTriCount; bt++) {
+          if (dTriMaxX[bt] < gMinX || dTriMinX[bt] > gMaxX || dTriMaxY[bt] < gMinY || dTriMinY[bt] > gMaxY || dTriMaxZ[bt] < gMinZ || dTriMinZ[bt] > gMaxZ) continue;
+          const ba = tTris[bt * 3] * 3, bb = tTris[bt * 3 + 1] * 3, bc = tTris[bt * 3 + 2] * 3;
+          const nx = bNorm[bt * 3], ny = bNorm[bt * 3 + 1], nz = bNorm[bt * 3 + 2];
+          // Check both exact triangle piercing AND close-approach (< minPad) along the body normal
+          const ax = initialPositions[a3], ay = initialPositions[a3 + 1], az = initialPositions[a3 + 2];
+          const bx = initialPositions[b3], by = initialPositions[b3 + 1], bz = initialPositions[b3 + 2];
+          const cx = initialPositions[c3], cy = initialPositions[c3 + 1], cz = initialPositions[c3 + 2];
+          const pierced =
+            segHitsTri(tPos[ba], tPos[ba + 1], tPos[ba + 2], tPos[bb], tPos[bb + 1], tPos[bb + 2], ax, ay, az, bx, by, bz, cx, cy, cz) ||
+            segHitsTri(tPos[bb], tPos[bb + 1], tPos[bb + 2], tPos[bc], tPos[bc + 1], tPos[bc + 2], ax, ay, az, bx, by, bz, cx, cy, cz) ||
+            segHitsTri(tPos[bc], tPos[bc + 1], tPos[bc + 2], tPos[ba], tPos[ba + 1], tPos[ba + 2], ax, ay, az, bx, by, bz, cx, cy, cz) ||
+            segHitsTri(ax, ay, az, bx, by, bz, tPos[ba], tPos[ba + 1], tPos[ba + 2], tPos[bb], tPos[bb + 1], tPos[bb + 2], tPos[bc], tPos[bc + 1], tPos[bc + 2]) ||
+            segHitsTri(bx, by, bz, cx, cy, cz, tPos[ba], tPos[ba + 1], tPos[ba + 2], tPos[bb], tPos[bb + 1], tPos[bb + 2], tPos[bc], tPos[bc + 1], tPos[bc + 2]) ||
+            segHitsTri(cx, cy, cz, ax, ay, az, tPos[ba], tPos[ba + 1], tPos[ba + 2], tPos[bb], tPos[bb + 1], tPos[bb + 2], tPos[bc], tPos[bc + 1], tPos[bc + 2]);
+          if (pierced) {
+            hits++;
+            const step = 0.0012;
+            for (const v of [va, vb, vc]) {
+              pushX[v] += nx * step; pushY[v] += ny * step; pushZ[v] += nz * step; pushW[v] += 1;
+            }
+          }
+        }
+      }
+      if (hits === 0) break;
+      for (let v = 0; v < totalVerts; v++) {
+        if (pushW[v] > 0) {
+          const inv = 1 / pushW[v];
+          initialPositions[v * 3] += pushX[v] * inv;
+          initialPositions[v * 3 + 1] += pushY[v] * inv;
+          initialPositions[v * 3 + 2] += pushZ[v] * inv;
+        }
+      }
+    }
+  }
   // 100% FREELY SIMULATED DRESS: ZERO pinned vertices and ZERO artificial attachments!
   const pinnedVertices = new Uint32Array(0);
   const pinnedSet = new Set<number>();

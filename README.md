@@ -586,7 +586,7 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 | --- | --- | --- | :---: | --- | ---: | ---: | ---: | ---: |
 | **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 2,138 v / 4,128 tris | welded UV seams / 1 binding | `f16` | **16.7 / 16.7 ms** (60.7 FPS) | **1.915 ms** | **104.4 FPS** | **1.74×** | 0 |
 | **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 16.8 ms** (59.7 FPS) | **1.733 ms** | **115.4 FPS** | **1.92×** | 0 |
-| **Contour** (100% unpinned mid-thigh strapped dress on deformable thighs-to-shoulders figure + 13-capsule skeletal core, `1/120 s`, `16.5 mm` rest / `37.3 mm` grab indent) | 5,647 v | watertight thighs-to-shoulders body + unpinned strapped dress / 2 bindings | `f16` | **16.7 / 16.7 ms** (60.2 FPS) | **5.568 ms** | **89.8 FPS** (2 substeps/frame) | **1.50×** | 0 |
+| **Contour** (100% unpinned mid-thigh strapped dress on PN-refined knees-to-shoulders figure + 13-capsule core, flush `2 mm` contact, `1/120 s`, `10.0 mm` rest / `30.0 mm` grab indent) | 8,669 v | PN-refined knees-to-shoulders body + 34-row unpinned dress / 2 bindings | `f16` | **16.7 / 16.7 ms** (60.4 FPS) | **5.282 ms** | **94.7 FPS** (2 substeps/frame) | **1.58×** | 0 |
 
 - **Pipeline Initialization (per-`GPUDevice` async parallel cache)**: **`19.3 ms`** cold parallel `core + selfContact` compilation (`+2.7 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.6 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
 - **72,361-Vertex Barycentric GPU Skinning**: **`0.310 ms/frame`** with `normalMode: 'recompute'` vs. **`0.045 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**6.9× faster**).

@@ -37,8 +37,8 @@ import { PLINTH_TOP_Y } from './fittingRoom.ts';
 
 export const FIGURE_SCALE = 1.70;
 
-/** Bind-pose normalized Y range covering mid-lower thighs (~0.705 m) -> hips -> waist -> bust -> shoulders (~1.525 m). */
-const BODY_BIND_Y_MIN = 0.370;
+/** Bind-pose normalized Y range covering upper-knee/lower-thighs (~0.605 m) -> hips -> waist -> bust -> shoulders (~1.525 m). */
+const BODY_BIND_Y_MIN = 0.310;
 const BODY_BIND_Y_MAX = 0.865;
 
 export interface StaticBodyColliderSpec {
@@ -374,9 +374,9 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   }
 
   const welded = weldSurfaceMesh(rawPos, Uint32Array.from(rawTris), 1e-6);
-  const numVerts = welded.simPositions.length / 3;
+  const origVertCount = welded.simPositions.length / 3;
 
-  // Enforce strict 2-manifold edge topology
+  // Enforce strict 2-manifold edge topology on base extracted patch
   const manifoldEdgeCnt = new Map<string, number>();
   const cleanTris: number[] = [];
   const rawTriN = welded.simTriangles.length / 3;
@@ -400,14 +400,142 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     manifoldEdgeCnt.set(k2, (manifoldEdgeCnt.get(k2) ?? 0) + 1);
     cleanTris.push(a, b, c);
   }
-  const triangles = Uint32Array.from(cleanTris);
 
-  const simToSrcVert = new Uint32Array(numVerts);
+  const simToSrcVert = new Uint32Array(origVertCount);
   simToSrcVert.fill(0xffffffff);
   for (let r = 0; r < rawSrcVerts.length; r++) {
     const sv = welded.renderToSim[r];
     if (simToSrcVert[sv] === 0xffffffff) simToSrcVert[sv] = rawSrcVerts[r];
   }
+
+  // Conforming PN-curved interior edge refinement (2 passes):
+  // The source GLB has coarse 35-50 mm triangles on the thighs & mid-waist vs 8-12 mm on the bust.
+  // Splitting ONLY interior edges (never boundary edges -> 0.000 mm watertight match with static legs/arms/neck,
+  // zero T-junctions, strict 2-manifold!) brings the entire deformable body to silky-smooth ~10-14 mm resolution!
+  const refPos: number[] = Array.from(welded.simPositions);
+  let refTris: number[] = cleanTris;
+  const parentA: number[] = new Array(origVertCount).fill(-1);
+  const parentB: number[] = new Array(origVertCount).fill(-1);
+  const pnOffset: number[] = new Array(origVertCount * 3).fill(0);
+  const eKey = (u: number, v: number) => (u < v ? `${u}:${v}` : `${v}:${u}`);
+
+  for (let pass = 0; pass < 2; pass++) {
+    const curV = refPos.length / 3;
+    const curT = refTris.length / 3;
+    const passEdgeCnt = new Map<string, number>();
+    for (let t = 0; t < curT; t++) {
+      const a = refTris[t * 3], b = refTris[t * 3 + 1], c = refTris[t * 3 + 2];
+      for (const [u, v] of [[a, b], [b, c], [c, a]] as [number, number][]) {
+        const k = eKey(u, v);
+        passEdgeCnt.set(k, (passEdgeCnt.get(k) ?? 0) + 1);
+      }
+    }
+
+    // Smooth area-weighted vertex normals for curved PN-triangle midpoint interpolation
+    const smoothN = new Float32Array(curV * 3);
+    for (let t = 0; t < curT; t++) {
+      const a = refTris[t * 3] * 3, b = refTris[t * 3 + 1] * 3, c = refTris[t * 3 + 2] * 3;
+      const abx = refPos[b] - refPos[a], aby = refPos[b + 1] - refPos[a + 1], abz = refPos[b + 2] - refPos[a + 2];
+      const acx = refPos[c] - refPos[a], acy = refPos[c + 1] - refPos[a + 1], acz = refPos[c + 2] - refPos[a + 2];
+      const nx = aby * acz - abz * acy;
+      const ny = abz * acx - abx * acz;
+      const nz = abx * acy - aby * acx;
+      smoothN[a] += nx; smoothN[a + 1] += ny; smoothN[a + 2] += nz;
+      smoothN[b] += nx; smoothN[b + 1] += ny; smoothN[b + 2] += nz;
+      smoothN[c] += nx; smoothN[c + 1] += ny; smoothN[c + 2] += nz;
+    }
+    for (let i = 0; i < curV; i++) {
+      const o = i * 3;
+      const l = Math.hypot(smoothN[o], smoothN[o + 1], smoothN[o + 2]) || 1;
+      smoothN[o] /= l; smoothN[o + 1] /= l; smoothN[o + 2] /= l;
+    }
+
+    const splitMid = new Map<string, number>();
+    const getOrSplit = (u: number, v: number): number => {
+      const k = eKey(u, v);
+      if (passEdgeCnt.get(k) !== 2) return -1; // NEVER split boundary edges!
+      const existing = splitMid.get(k);
+      if (existing !== undefined) return existing;
+      const u3 = u * 3, v3 = v * 3;
+      const dx = refPos[v3] - refPos[u3];
+      const dy = refPos[v3 + 1] - refPos[u3 + 1];
+      const dz = refPos[v3 + 2] - refPos[u3 + 2];
+      const len = Math.hypot(dx, dy, dz);
+      const midY = 0.5 * (refPos[u3 + 1] + refPos[v3 + 1]);
+      // Target coarse thighs (< 0.92 m) and mid-waist (1.15..1.31 m) down to ~11-14 mm; keep dense bust untouched
+      const thresh = (midY < 0.92 || (midY > 1.15 && midY < 1.31)) ? 0.0205 : 0.028;
+      if (len <= thresh) return -1;
+
+      const dotU = dx * smoothN[u3] + dy * smoothN[u3 + 1] + dz * smoothN[u3 + 2];
+      const dotV = (-dx) * smoothN[v3] + (-dy) * smoothN[v3 + 1] + (-dz) * smoothN[v3 + 2];
+      let ox = -0.125 * (dotU * smoothN[u3] + dotV * smoothN[v3]);
+      let oy = -0.125 * (dotU * smoothN[u3 + 1] + dotV * smoothN[v3 + 1]);
+      let oz = -0.125 * (dotU * smoothN[u3 + 2] + dotV * smoothN[v3 + 2]);
+      const oLen = Math.hypot(ox, oy, oz);
+      if (oLen > 0.0025) {
+        const sc = 0.0025 / oLen;
+        ox *= sc; oy *= sc; oz *= sc;
+      }
+      const id = refPos.length / 3;
+      refPos.push(
+        0.5 * (refPos[u3] + refPos[v3]) + ox,
+        0.5 * (refPos[u3 + 1] + refPos[v3 + 1]) + oy,
+        0.5 * (refPos[u3 + 2] + refPos[v3 + 2]) + oz,
+      );
+      parentA.push(u);
+      parentB.push(v);
+      pnOffset.push(ox, oy, oz);
+      splitMid.set(k, id);
+      return id;
+    };
+
+    const nextTris: number[] = [];
+    for (let t = 0; t < curT; t++) {
+      const a = refTris[t * 3], b = refTris[t * 3 + 1], c = refTris[t * 3 + 2];
+      const mab = getOrSplit(a, b);
+      const mbc = getOrSplit(b, c);
+      const mca = getOrSplit(c, a);
+      const cnt = (mab >= 0 ? 1 : 0) + (mbc >= 0 ? 1 : 0) + (mca >= 0 ? 1 : 0);
+      if (cnt === 0) {
+        nextTris.push(a, b, c);
+      } else if (cnt === 3) {
+        nextTris.push(a, mab, mca, b, mbc, mab, c, mca, mbc, mab, mbc, mca);
+      } else if (cnt === 1) {
+        if (mab >= 0) nextTris.push(a, mab, c, mab, b, c);
+        else if (mbc >= 0) nextTris.push(b, mbc, a, mbc, c, a);
+        else nextTris.push(c, mca, b, mca, a, b);
+      } else {
+        let v0: number, v1: number, v2: number, m01: number, m20: number;
+        if (mbc < 0) { v0 = a; v1 = b; v2 = c; m01 = mab; m20 = mca; }
+        else if (mca < 0) { v0 = b; v1 = c; v2 = a; m01 = mbc; m20 = mab; }
+        else { v0 = c; v1 = a; v2 = b; m01 = mca; m20 = mbc; }
+        nextTris.push(v0, m01, m20);
+        const d1 = Math.hypot(
+          refPos[v2 * 3] - refPos[m01 * 3],
+          refPos[v2 * 3 + 1] - refPos[m01 * 3 + 1],
+          refPos[v2 * 3 + 2] - refPos[m01 * 3 + 2],
+        );
+        const d2 = Math.hypot(
+          refPos[v1 * 3] - refPos[m20 * 3],
+          refPos[v1 * 3 + 1] - refPos[m20 * 3 + 1],
+          refPos[v1 * 3 + 2] - refPos[m20 * 3 + 2],
+        );
+        if (d1 <= d2) {
+          nextTris.push(m01, v1, v2, m01, v2, m20);
+        } else {
+          nextTris.push(m01, v1, m20, v1, v2, m20);
+        }
+      }
+    }
+    refTris = nextTris;
+  }
+
+  const numVerts = refPos.length / 3;
+  const refinedPositions = Float32Array.from(refPos);
+  const triangles = Uint32Array.from(refTris);
+  const parentAArr = Int32Array.from(parentA);
+  const parentBArr = Int32Array.from(parentB);
+  const pnOffsetArr = Float32Array.from(pnOffset);
 
   // Open boundary ring detection: Ring 0 is pinned via `pinnedVertices` for 0.000 mm watertight seams
   const edgeCnt = new Map<string, number>();
@@ -445,7 +573,7 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   for (let head = 0; head < ringQueue.length; head++) {
     const u = ringQueue[head];
     const d = borderDist[u];
-    if (d >= 3) continue;
+    if (d >= 4) continue;
     const nbs = adj[u];
     for (let k = 0; k < nbs.length; k++) {
       const v = nbs[k];
@@ -456,42 +584,50 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     }
   }
 
-  // Plush anatomical compliance profile across thighs -> hips -> waist -> bust -> shoulders:
-  //   - Waist / flanks / midriff / hips / thighs: super plush & deeply yielding (0.68x..0.95x)
-  //   - Collarbones / trapezius shoulders: realistic bone-backed support (1.30x..1.45x) so unpinned straps
-  //     drape smoothly and gently indent the shoulders without sinking through bone
-  //   - Open boundary rings (lower thighs, armholes, neck): ring 0 pinned (0.000 mm seam gap), rings 1-2 smooth collar
+  // Plush anatomical compliance profile across knees -> thighs -> hips -> waist -> bust -> shoulders:
+  //   - Waist / flanks / midriff / hips / skirt-covered thighs: super plush & deeply yielding (0.68x..0.95x)
+  //   - Lower thighs below hem (y = 0.605..0.70 m): smooth quadratic feathering (0.78x -> 28.8x) so thigh
+  //     deformation rolls off organically into the knee with ZERO hard seam crease or lighting step!
+  //   - Collarbones / trapezius shoulders: realistic bone-backed support (1.05x..1.80x)
+  //   - Open boundary seams (knees, armholes, neck): ring 0 pinned (0.000 mm seam gap), rings 1-3 smooth collar
   const vertexStiffnessScale = new Float32Array(numVerts);
   for (let i = 0; i < numVerts; i++) {
     const d = borderDist[i];
     if (d === 0) {
       vertexStiffnessScale[i] = 1.0;
-    } else if (d === 1) {
-      vertexStiffnessScale[i] = 1.85;
-    } else if (d === 2) {
-      vertexStiffnessScale[i] = 1.25;
     } else {
-      const y = welded.simPositions[i * 3 + 1];
+      const y = refinedPositions[i * 3 + 1];
+      let scale: number;
       if (y > 1.385) {
         // Upper chest / sternum / clavicle / trapezius shoulder bone-backed support
         const t = Math.min(1, (y - 1.385) / 0.115);
-        vertexStiffnessScale[i] = 1.05 + 0.75 * t; // 1.05x upper bust -> 1.80x collarbone/shoulder crest
+        scale = 1.05 + 0.75 * t; // 1.05x upper bust -> 1.80x collarbone/shoulder crest
       } else if (y < 0.96) {
-        // Soft plush thighs & lower hips (visibly yield under skirt stretch instead of poking!)
-        const t = Math.min(1, (0.96 - y) / 0.24);
-        vertexStiffnessScale[i] = 0.88 - 0.12 * t; // 0.88x hip -> 0.76x plush thigh
+        if (y >= 0.70) {
+          // Soft plush thighs & lower hips (visibly yield smoothly under skirt stretch!)
+          const t = Math.min(1, (0.96 - y) / 0.26);
+          scale = 0.88 - 0.12 * t; // 0.88x hip -> 0.76x plush mid-thigh
+        } else {
+          // Smooth quadratic feathering over the 9.5 cm zone above the knee seam -> zero crease!
+          const f = Math.max(0, Math.min(1, (0.70 - y) / 0.095));
+          scale = 0.78 + 28.0 * f * f;
+        }
       } else {
         // Ultra-plush waist, midriff, flanks, ribs & bust
         const waistSoft = Math.exp(-Math.pow((y - 1.20) / 0.14, 2));
-        vertexStiffnessScale[i] = 1.00 - 0.32 * waistSoft; // 0.68x waist .. 1.00x bust/hips
+        scale = 1.00 - 0.32 * waistSoft; // 0.68x waist .. 1.00x bust/hips
       }
+      if (d === 1) scale = Math.max(scale, 10.0);
+      else if (d === 2) scale = Math.max(scale, 4.5);
+      else if (d === 3) scale = Math.max(scale, 2.0);
+      vertexStiffnessScale[i] = scale;
     }
   }
 
   // Build BufferGeometry + TSL anatomical alabaster / mm contour heatmap material
   const torsoGeo = new THREE.BufferGeometry();
-  const initialPositions = new Float32Array(welded.simPositions);
-  const currentTargets = new Float32Array(welded.simPositions);
+  const initialPositions = new Float32Array(refinedPositions);
+  const currentTargets = new Float32Array(refinedPositions);
   const targetPosAttr = new THREE.BufferAttribute(currentTargets, 3);
   targetPosAttr.setUsage(THREE.DynamicDrawUsage);
 
@@ -593,50 +729,50 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     return { cx: mcx, cz: mcz, r: Math.min(rx, rz) };
   };
   const lThighHi = measureThighBand(1, 0.78, 0.89);
-  const lThighLo = measureThighBand(1, 0.65, 0.78);
+  const lThighLo = measureThighBand(1, 0.60, 0.72);
   const rThighHi = measureThighBand(-1, 0.78, 0.89);
-  const rThighLo = measureThighBand(-1, 0.65, 0.78);
+  const rThighLo = measureThighBand(-1, 0.60, 0.72);
 
   // ── Layer A: Static outer colliders strictly OUTSIDE the deformable AnimatedBody patch
-  // (head, upper neck, upper arms, and lower knees below y = 0.705 m).
-  // All dress-covered anatomy (both thighs, hips, torso, bust, collarbones, shoulders) is now
-  // 100% real deformable `AnimatedBody` triangles — ZERO static outer capsules competing with the dress!
+  // (head, upper neck, upper arms, and lower knees below y = 0.605 m).
+  // All dress-covered anatomy (both thighs down to above the knees, hips, torso, bust, collarbones, shoulders)
+  // is now 100% real refined deformable `AnimatedBody` triangles!
   guardColliders.push(
     { label: 'head', a: [pHead[0], pHead[1] + 0.008, pHead[2] + 0.005], b: [pHead[0], pHead[1] + 0.075, pHead[2] + 0.005], radius: 0.074 },
     { label: 'neck', a: [pNeck[0], 1.530, pNeck[2]], b: [pHead[0], pHead[1], pHead[2]], radius: 0.044 },
     // Upper arms starting cleanly outside the deformable shoulder boundary
     { label: 'arm-left', a: [pLArm[0] + 0.015, pLArm[1] - 0.015, pLArm[2]], b: [pLFore[0], pLFore[1], pLFore[2]], radius: 0.040 },
     { label: 'arm-right', a: [pRArm[0] - 0.015, pRArm[1] - 0.015, pRArm[2]], b: [pRFore[0], pRFore[1], pRFore[2]], radius: 0.040 },
-    // Lower legs cleanly below the deformable mid-lower thigh seam (y < 0.705 m)
-    { label: 'knee-left', a: [lThighLo.cx, 0.675, lThighLo.cz], b: [pLKnee[0], pLKnee[1], pLKnee[2]], radius: 0.050 },
-    { label: 'knee-right', a: [rThighLo.cx, 0.675, rThighLo.cz], b: [pRKnee[0], pRKnee[1], pRKnee[2]], radius: 0.050 },
+    // Lower legs cleanly below the deformable lower-thigh knee seam (y < 0.605 m)
+    { label: 'knee-left', a: [lThighLo.cx, 0.585, lThighLo.cz], b: [pLKnee[0], 0.450, pLKnee[2]], radius: 0.046 },
+    { label: 'knee-right', a: [rThighLo.cx, 0.585, rThighLo.cz], b: [pRKnee[0], 0.450, pRKnee[2]], radius: 0.046 },
   );
 
   // ── Layer B: Deeply inset anatomical inner skeletal core (~2.0–3.2 cm BENEATH deformable skin!)
   // Gives plush soft-tissue yield across shoulders, chest, waist, hips, and thighs while stopping
   // violent inward/upward thrusts solidly on bone so cloth can NEVER be pulled through the body!
   guardColliders.push(
-    // Inner clavicle / manubrium bone core (~2.0–2.6 cm below shoulder & collarbone skin, prevents sternal collapse!)
-    { label: 'core-clavicle', a: [cx - 0.088, pSpine2[1] + 0.076, -0.050], b: [cx + 0.088, pSpine2[1] + 0.076, -0.050], radius: 0.048 },
-    // Inner ribcage / upper-sternum core (~2.3 cm beneath front sternum & ribs, overlaps smoothly with clavicle)
-    { label: 'core-ribcage', a: [cx - 0.048, pSpine2[1] - 0.004, -0.030], b: [cx + 0.048, pSpine2[1] - 0.004, -0.030], radius: 0.066 },
+    // Inner clavicle bone core (~2.2 cm below lateral shoulder & collarbone skin -> flush straps!)
+    { label: 'core-clavicle', a: [cx - 0.088, pSpine2[1] + 0.076, -0.052], b: [cx + 0.088, pSpine2[1] + 0.076, -0.052], radius: 0.046 },
+    // Inner ribcage / central manubrium-sternum core (~1.6 cm beneath center sternum, clear of lateral straps)
+    { label: 'core-ribcage', a: [cx - 0.044, pSpine2[1] + 0.014, -0.024], b: [cx + 0.044, pSpine2[1] + 0.014, -0.024], radius: 0.068 },
     // Twin overlapping inner lumbar/waist pillars (continuous anterior bone wall -> zero waist pull-through!)
     { label: 'core-lumbar-l', a: [cx + 0.037, pHips[1] + 0.028, -0.021], b: [cx + 0.041, pSpine1[1] + 0.072, -0.033], radius: 0.057 },
     { label: 'core-lumbar-r', a: [cx - 0.037, pHips[1] + 0.028, -0.021], b: [cx - 0.041, pSpine1[1] + 0.072, -0.033], radius: 0.057 },
     // Inner iliac pelvis core
     { label: 'core-pelvis', a: [cx - 0.068, pHips[1] - 0.016, -0.048], b: [cx + 0.068, pHips[1] - 0.016, -0.048], radius: 0.064 },
-    // Deeply inset femur bones inside both deformable thighs (~2.2 cm beneath skin so thighs yield cleanly!)
+    // Deeply inset femur bones inside both deformable thighs (~2.0 cm beneath skin down to knee!)
     {
       label: 'core-femur-left',
       a: [lThighHi.cx, 0.900, lThighHi.cz],
-      b: [lThighLo.cx, 0.700, lThighLo.cz],
-      radius: Math.max(0.032, lThighLo.r - 0.020),
+      b: [lThighLo.cx, 0.615, lThighLo.cz],
+      radius: Math.max(0.028, lThighLo.r - 0.020),
     },
     {
       label: 'core-femur-right',
       a: [rThighHi.cx, 0.900, rThighHi.cz],
-      b: [rThighLo.cx, 0.700, rThighLo.cz],
-      radius: Math.max(0.032, rThighLo.r - 0.020),
+      b: [rThighLo.cx, 0.615, rThighLo.cz],
+      radius: Math.max(0.028, rThighLo.r - 0.020),
     },
   );
 
@@ -703,7 +839,7 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     skinned.updateMatrixWorld(true);
     const mw = skinned.matrixWorld;
 
-    for (let i = 0; i < numVerts; i++) {
+    for (let i = 0; i < origVertCount; i++) {
       const si = simToSrcVert[i];
       evalV.fromBufferAttribute(posAttr, si);
       skinned.applyBoneTransform(si, evalV);
@@ -712,6 +848,15 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
       outTargets[o] = evalV.x;
       outTargets[o + 1] = evalV.y;
       outTargets[o + 2] = evalV.z;
+    }
+    // Propagate exact pose targets to PN-refined interior vertices in topological order (zero allocations!)
+    for (let i = origVertCount; i < numVerts; i++) {
+      const a = parentAArr[i] * 3;
+      const b = parentBArr[i] * 3;
+      const o = i * 3;
+      outTargets[o] = 0.5 * (outTargets[a] + outTargets[b]) + pnOffsetArr[o];
+      outTargets[o + 1] = 0.5 * (outTargets[a + 1] + outTargets[b + 1]) + pnOffsetArr[o + 1];
+      outTargets[o + 2] = 0.5 * (outTargets[a + 2] + outTargets[b + 2]) + pnOffsetArr[o + 2];
     }
 
     for (let k = 0; k < boundaryVertices.length; k++) {
