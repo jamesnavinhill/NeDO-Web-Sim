@@ -2258,6 +2258,9 @@ export class NedoWorld implements World {
           world.constraintsDirty = true;
         }
         if (enabled) {
+          // Disabled animated vertices do not run prediction, so the shared
+          // rest-shape cache may have been built from stale inertial data.
+          if (rec.kind === 'animated') world.animRestDirty = true;
           world.wakeGroup(rec.solverGroup);
         } else if (world.sleepingCfg.enabled) {
           rec.wakeNeighborsPending = true;
@@ -2323,6 +2326,9 @@ export class NedoWorld implements World {
           const prevX = rec.pinTargets[vertexIndex * 3];
           const prevY = rec.pinTargets[vertexIndex * 3 + 1];
           const prevZ = rec.pinTargets[vertexIndex * 3 + 2];
+          if (rec.kind === 'animated' && (!wasPinned || wasCaptured || target[0] !== prevX || target[1] !== prevY || target[2] !== prevZ)) {
+            world.animRestDirty = true;
+          }
           if (!wasPinned || target[0] !== prevX || target[1] !== prevY || target[2] !== prevZ) {
             world.stepPinsMoved = true;
             const d = Math.hypot(target[0] - prevX, target[1] - prevY, target[2] - prevZ);
@@ -2362,6 +2368,7 @@ export class NedoWorld implements World {
             }
           }
         } else if (rec.hasLiveState) {
+          if (rec.kind === 'animated') world.animRestDirty = true;
           if ((rec.pinMovedMark[vertexIndex] & 2) !== 0) {
             rec.pinMovedMark[vertexIndex] &= ~2;
             rec.activeMovedPinCount = Math.max(0, rec.activeMovedPinCount - 1);
@@ -2405,6 +2412,7 @@ export class NedoWorld implements World {
         if (!Number.isInteger(vertexIndex) || vertexIndex < 0 || vertexIndex >= rec.vertexCount) return;
         world.wakeGroup(rec.solverGroup);
         if (rec.pinned[vertexIndex] !== 0) {
+          if (rec.kind === 'animated') world.animRestDirty = true;
           rec.pinned[vertexIndex] = 0;
           rec.pinnedCount = Math.max(0, rec.pinnedCount - 1);
         }
@@ -2442,6 +2450,9 @@ export class NedoWorld implements World {
           const prevX = rec.pinTargets[v * 3];
           const prevY = rec.pinTargets[v * 3 + 1];
           const prevZ = rec.pinTargets[v * 3 + 2];
+          if (rec.kind === 'animated' && (!wasPinned || wasCaptured || tx !== prevX || ty !== prevY || tz !== prevZ)) {
+            world.animRestDirty = true;
+          }
           if (!wasPinned || tx !== prevX || ty !== prevY || tz !== prevZ) {
             world.stepPinsMoved = true;
             const d = Math.hypot(tx - prevX, ty - prevY, tz - prevZ);

@@ -6,6 +6,87 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
     await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
   });
 
+  test('re-enabled pooled animated bodies rebuild their membrane rest shape', async ({ page }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error('No WebGPU adapter');
+      const device = await adapter.requestDevice();
+      const errors: string[] = [];
+      device.onuncapturederror = (e) => errors.push(e.error.message);
+      const run = async (forceRestRefresh: boolean) => {
+        const world = await Nedo.createWorld({ device, gravity: [0, 0, 0], fixedDt: 1 / 300,
+          contact: { dat: false, selfContact: false } });
+        try {
+          const live = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 1, segmentsY: 1 });
+          const pooled = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 1, segmentsY: 1, center: [1, 0, 0] });
+          world.addAnimatedBody(live);
+          const anim = world.addAnimatedBody({ ...pooled, enabled: false, targetStiffness: 100, membraneStiffness: 800 });
+          world.step(1);
+          const targets = new Float32Array(pooled.positions);
+          for (let i = 0; i < targets.length; i += 3) targets[i] = 1 + (targets[i] - 1) * 1.4;
+          anim.setTargetPositions(targets);
+          world.step(1);
+          anim.setEnabled(true);
+          if (forceRestRefresh) anim.setMembraneStiffness(anim.membraneStiffness);
+          world.step(1);
+          return Array.from(await anim.readPositions());
+        } finally { world.dispose(); }
+      };
+      try {
+        const ordinary = await run(false);
+        const forced = await run(true);
+        await device.queue.onSubmittedWorkDone();
+        return { ordinary, forced, errors };
+      } finally { device.destroy(); }
+    });
+    expect(res.errors).toEqual([]);
+    expect(res.ordinary.every(Number.isFinite)).toBe(true);
+    expect(res.forced.every(Number.isFinite)).toBe(true);
+    for (let i = 0; i < res.ordinary.length; i++) expect(res.ordinary[i]).toBeCloseTo(res.forced[i], 5);
+  });
+
+  test('animated membrane rest cache refreshes when pin targets change independently', async ({ page }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error('No WebGPU adapter');
+      const device = await adapter.requestDevice();
+      const errors: string[] = [];
+      device.onuncapturederror = (e) => errors.push(e.error.message);
+      async function run(forceRestRefresh: boolean, method: 'pin' | 'bulk' | 'unpin') {
+        const world = await Nedo.createWorld({ device, gravity: [0, 0, 0], fixedDt: 1 / 300,
+          contact: { dat: false, selfContact: false } });
+        try {
+          const mesh = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 1, segmentsY: 1 });
+          const anim = world.addAnimatedBody({ ...mesh, pinnedVertices: [0], targetStiffness: 100, membraneStiffness: 800 });
+          if (method === 'unpin') anim.pinVertex(0, [mesh.positions[0], mesh.positions[1] + 0.1, mesh.positions[2]]);
+          world.step(1);
+          const target = new Float32Array([mesh.positions[0], mesh.positions[1] + 0.1, mesh.positions[2]]);
+          if (method === 'pin') anim.pinVertex(0, [target[0], target[1], target[2]]);
+          else if (method === 'bulk') anim.setPinTargets([0], target);
+          else anim.unpinVertex(0);
+          if (forceRestRefresh) anim.setMembraneStiffness(anim.membraneStiffness);
+          world.step(1);
+          return Array.from(await anim.readPositions());
+        } finally { world.dispose(); }
+      }
+      try {
+        const comparisons = [];
+        for (const method of ['pin', 'bulk', 'unpin'] as const) {
+          comparisons.push({ method, ordinary: await run(false, method), forced: await run(true, method) });
+        }
+        await device.queue.onSubmittedWorkDone();
+        return { comparisons, errors };
+      } finally { device.destroy(); }
+    });
+    expect(res.errors).toEqual([]);
+    for (const { method, ordinary, forced } of res.comparisons) {
+      const max = Math.max(...ordinary.map((x, i) => Math.abs(x - forced[i])));
+      expect(max, method).toBeLessThan(5e-6);
+    }
+  });
+
   test('matches CPU reference within < 1e-4 across membrane, laplacian, and none modes + live surface attachments', async ({
     page,
   }) => {

@@ -437,6 +437,7 @@ const bodice = world.addCloth({
   triangles: bodiceTriangles,
   material: { ...ClothPresets.cotton, triKe: 95, triKa: 190, edgeKe: 0.0022, dampingRate: 1.4 },
 });
+// Membrane rest shapes refresh on pin edits and when a pooled body is re-enabled.
 const stay = world.addSurfaceAttachment({
   body: bodice,
   vertexIndex: 12,
