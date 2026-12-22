@@ -548,7 +548,7 @@ export interface SurfaceAttachmentDescriptor {
   body: DeformableBody;
   /** Integer vertex index on `body` in `[0, body.vertexCount)`. */
   vertexIndex: number;
-  /** Host surface body (typically an `AnimatedBody`, or any cloth/soft body with surface triangles). */
+  /** Host surface body (typically an `AnimatedBody`, or any cloth/soft body with surface triangles). A disabled host disables its attachment spring until re-enabled. */
   surfaceBody: DeformableBody;
   /** Surface triangle index on `surfaceBody`. */
   triangleIndex: number;

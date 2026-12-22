@@ -1530,7 +1530,7 @@ export class NedoWorld implements World {
     }
     for (let i = 0; i < this.springs.length; i++) {
       const sp = this.springs[i];
-      if (sp.enabled && sp.body.enabled && sp.stiffness > 0) return false;
+      if (sp.enabled && sp.body.enabled && (!sp.surfaceBody || sp.surfaceBody.enabled) && sp.stiffness > 0) return false;
     }
     if (this.groupSleeping.length === 0) return false;
     let anyEnabled = false;
@@ -1584,7 +1584,9 @@ export class NedoWorld implements World {
     }
     for (let s = 0; s < this.springs.length; s++) {
       const sp = this.springs[s];
-      if (sp.enabled && sp.body.enabled) groupHasForce[sp.body.solverGroup] = 1;
+      if (sp.enabled && sp.body.enabled && (!sp.surfaceBody || sp.surfaceBody.enabled)) {
+        groupHasForce[sp.body.solverGroup] = 1;
+      }
     }
     // On WebGPU, `rigidWakeAttachments.wgsl` sets `wakeSticky` -> `bodyWokeFlags` whenever an
     // active attachment's rigid anchor moves > speedThreshold * dt, so stationary attachments allow
@@ -2253,9 +2255,16 @@ export class NedoWorld implements World {
         rec.aabbGpuEpoch = -1;
         rec.flagsDirty = true;
         world.bodyFlagsDirty = true;
-        if (world.surfaceAttachments.some((a) => a.body === rec || a.surfaceBody === rec)) {
+        for (let i = 0; i < world.surfaceAttachments.length; i++) {
+          const att = world.surfaceAttachments[i];
+          if (att.body !== rec && att.surfaceBody !== rec) continue;
           world.surfAttDirty = true;
           world.constraintsDirty = true;
+          // Host transitions change whether the backing spring can act. Wake the
+          // garment even when its AABB is far from the host (e.g. local offsets).
+          if (att.surfaceBody === rec && att.enabled && att.body.enabled) {
+            world.wakeGroup(att.body.solverGroup);
+          }
         }
         if (enabled) {
           world.wakeGroup(rec.solverGroup);
