@@ -236,6 +236,7 @@ interface InternalBodyRecord {
   animTargetsDirty?: boolean;
   animTargetsSnapPrev?: boolean;
   animHasMotion?: boolean;
+  animMaxDisp?: number;
 }
 
 interface InternalSurfaceAttachment {
@@ -570,6 +571,9 @@ export class NedoWorld implements World {
   private surfAttDirty = false;
   private animTargetsDirty = false;
   private animRestDirty = true;
+  private stepPinsMoved = false;
+  private stepPinMaxDisp = 0;
+  private ballisticSpeedFloor = 0;
   private filtersDirty = false;
   private bodyFlagsDirty = false;
   private renderExportStale = false;
@@ -2221,6 +2225,7 @@ export class NedoWorld implements World {
       animTargetsDirty: false,
       animTargetsSnapPrev: false,
       animHasMotion: false,
+      animMaxDisp: 0,
     };
 
     this.bodies.push(rec);
@@ -2315,6 +2320,14 @@ export class NedoWorld implements World {
           rec.pinnedCount++;
         }
         if (target) {
+          const prevX = rec.pinTargets[vertexIndex * 3];
+          const prevY = rec.pinTargets[vertexIndex * 3 + 1];
+          const prevZ = rec.pinTargets[vertexIndex * 3 + 2];
+          if (!wasPinned || target[0] !== prevX || target[1] !== prevY || target[2] !== prevZ) {
+            world.stepPinsMoved = true;
+            const d = Math.hypot(target[0] - prevX, target[1] - prevY, target[2] - prevZ);
+            if (d > world.stepPinMaxDisp) world.stepPinMaxDisp = d;
+          }
           rec.pinTargets[vertexIndex * 3] = target[0];
           rec.pinTargets[vertexIndex * 3 + 1] = target[1];
           rec.pinTargets[vertexIndex * 3 + 2] = target[2];
@@ -2426,6 +2439,14 @@ export class NedoWorld implements World {
             rec.pinnedCount++;
           }
           rec.pinCapturedOnGpu[v] = 0;
+          const prevX = rec.pinTargets[v * 3];
+          const prevY = rec.pinTargets[v * 3 + 1];
+          const prevZ = rec.pinTargets[v * 3 + 2];
+          if (!wasPinned || tx !== prevX || ty !== prevY || tz !== prevZ) {
+            world.stepPinsMoved = true;
+            const d = Math.hypot(tx - prevX, ty - prevY, tz - prevZ);
+            if (d > world.stepPinMaxDisp) world.stepPinMaxDisp = d;
+          }
           rec.pinTargets[v * 3] = tx;
           rec.pinTargets[v * 3 + 1] = ty;
           rec.pinTargets[v * 3 + 2] = tz;
@@ -2579,6 +2600,7 @@ export class NedoWorld implements World {
           const dvx = impulse[0] * invM;
           const dvy = impulse[1] * invM;
           const dvz = impulse[2] * invM;
+          world.ballisticSpeedFloor += Math.hypot(dvx, dvy, dvz);
           if (rec.hasLiveState) {
             if (world.gpu) {
               world.queueImpulsePatch(rec.vertOffset + vertexIndex, dvx, dvy, dvz);
@@ -2607,6 +2629,7 @@ export class NedoWorld implements World {
           const dvx = impulse[0] * invM;
           const dvy = impulse[1] * invM;
           const dvz = impulse[2] * invM;
+          world.ballisticSpeedFloor += Math.hypot(dvx, dvy, dvz);
           if (rec.hasLiveState) {
             if (world.gpu) {
               world.pendingRangeImpulses.push({ body: rec, dvx, dvy, dvz });
@@ -2995,8 +3018,21 @@ export class NedoWorld implements World {
         }
         world.wakeGroup(rec.solverGroup);
         rec.positions.set(positions ?? rec.restPositions);
-        if (velocities) rec.velocities.set(velocities);
-        else rec.velocities.fill(0);
+        if (velocities) {
+          rec.velocities.set(velocities);
+          let maxV2 = 0;
+          for (let i = 0; i < expected; i += 3) {
+            const vx = velocities[i], vy = velocities[i + 1], vz = velocities[i + 2];
+            const v2 = vx * vx + vy * vy + vz * vz;
+            if (v2 > maxV2) maxV2 = v2;
+          }
+          if (maxV2 > 0) {
+            const maxV = Math.sqrt(maxV2);
+            if (maxV > world.ballisticSpeedFloor) world.ballisticSpeedFloor = maxV;
+          }
+        } else {
+          rec.velocities.fill(0);
+        }
         // Reset pinTargets & prevPinTargets atomically to the reset positions so pinned
         // vertices never snap or interpolate back to stale pre-reset poses!
         rec.pinTargets.set(rec.positions);
@@ -3007,6 +3043,7 @@ export class NedoWorld implements World {
           rec.animTargetsDirty = false;
           rec.animTargetsSnapPrev = false;
           rec.animHasMotion = false;
+          rec.animMaxDisp = 0;
           world.animRestDirty = true;
         }
         rec.pinMovedMark.fill(0);
@@ -3156,10 +3193,18 @@ export class NedoWorld implements World {
               `AnimatedBody.setTargetPositions expected Float32Array of length >= ${expected}, got ${positions.length}.`,
             );
           }
-          for (let i = 0; i < expected; i++) {
-            if (!Number.isFinite(positions[i])) {
+          const prevAnim = rec.animPrevTarget!;
+          let maxAnimD2 = 0;
+          for (let i = 0; i < expected; i += 3) {
+            const px = positions[i], py = positions[i + 1], pz = positions[i + 2];
+            if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) {
               throw new ConfigValidationError(`AnimatedBody.setTargetPositions positions[${i}] must be finite.`);
             }
+            const dx = px - prevAnim[i];
+            const dy = py - prevAnim[i + 1];
+            const dz = pz - prevAnim[i + 2];
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > maxAnimD2) maxAnimD2 = d2;
           }
           rec.animNextTarget!.set(positions.subarray(0, expected));
           const snap = options?.teleport === true;
@@ -3167,8 +3212,10 @@ export class NedoWorld implements World {
             rec.animPrevTarget!.set(rec.animNextTarget!);
             rec.animTargetsSnapPrev = true;
             rec.animHasMotion = false;
+            rec.animMaxDisp = 0;
           } else {
             rec.animHasMotion = true;
+            rec.animMaxDisp = Math.sqrt(maxAnimD2);
           }
           rec.animTargetsDirty = true;
           world.animTargetsDirty = true;
@@ -6033,6 +6080,7 @@ export class NedoWorld implements World {
       if (b.kind === 'animated' && b.animHasMotion) {
         b.animPrevTarget!.set(b.animNextTarget!);
         b.animHasMotion = false;
+        b.animMaxDisp = 0;
       }
     }
   }
@@ -6880,13 +6928,35 @@ export class NedoWorld implements World {
     let hasAnimatedLaplacian = false;
     let hasAnyAnimated = false;
     let hasAnyPinned = false;
+    let hasMovedPinsOrColliders = this.stepPinsMoved || this.rigidBodies.length > 0;
+    let maxKinematicDisp = this.stepPinMaxDisp;
     for (let i = 0; i < this.bodies.length; i++) {
       const b = this.bodies[i];
-      if (b.enabled && b.pinnedCount > 0) hasAnyPinned = true;
+      if (b.enabled && b.pinnedCount > 0) {
+        hasAnyPinned = true;
+        if (b.movedPinCount > 0 || b.activeMovedPinCount > 0) {
+          hasMovedPinsOrColliders = true;
+          const cnt = b.activeMovedPinCount > 0 ? b.activeMovedPinCount : b.movedPinCount;
+          for (let k = 0; k < cnt; k++) {
+            const v3 = b.movedPins[k] * 3;
+            const d = Math.hypot(
+              b.pinTargets[v3] - b.prevPinTargets[v3],
+              b.pinTargets[v3 + 1] - b.prevPinTargets[v3 + 1],
+              b.pinTargets[v3 + 2] - b.prevPinTargets[v3 + 2],
+            );
+            if (d > maxKinematicDisp) maxKinematicDisp = d;
+          }
+        }
+      }
       const r = b.kind === 'animated' ? (b.animContactRadius ?? 0) : (b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0);
       if (r > maxBodyContactRadius) maxBodyContactRadius = r;
       if (b.kind === 'animated' && b.enabled) {
         hasAnyAnimated = true;
+        if (b.animHasMotion) {
+          hasMovedPinsOrColliders = true;
+          const ad = b.animMaxDisp ?? 0;
+          if (ad > maxKinematicDisp) maxKinematicDisp = ad;
+        }
         if (b.animRegularization === 'laplacian' && (b.animMembraneStiffness ?? 0) > 0) {
           hasAnimatedLaplacian = true;
         }
@@ -6899,6 +6969,21 @@ export class NedoWorld implements World {
       if (!c.enabled) continue;
       if (c.type === 'plane') numPlaneColliders++;
       else numNonPlaneColliders++;
+      if (
+        c.p0[0] !== c.prevP0[0] || c.p0[1] !== c.prevP0[1] || c.p0[2] !== c.prevP0[2] ||
+        c.p1[0] !== c.prevP1[0] || c.p1[1] !== c.prevP1[1] || c.p1[2] !== c.prevP1[2] ||
+        c.quat[0] !== c.prevQuat[0] || c.quat[1] !== c.prevQuat[1] || c.quat[2] !== c.prevQuat[2] || c.quat[3] !== c.prevQuat[3]
+      ) {
+        hasMovedPinsOrColliders = true;
+        const d0 = Math.hypot(c.p0[0] - c.prevP0[0], c.p0[1] - c.prevP0[1], c.p0[2] - c.prevP0[2]);
+        const d1 = Math.hypot(c.p1[0] - c.prevP1[0], c.p1[1] - c.prevP1[1], c.p1[2] - c.prevP1[2]);
+        const qDot = Math.min(1, Math.abs(
+          c.quat[0] * c.prevQuat[0] + c.quat[1] * c.prevQuat[1] + c.quat[2] * c.prevQuat[2] + c.quat[3] * c.prevQuat[3],
+        ));
+        const rotArc = 2 * Math.acos(qDot) * (c.radius + Math.max(Math.abs(c.p1[0]), Math.abs(c.p1[1]), Math.abs(c.p1[2]), 0.15));
+        const cd = Math.max(d0, d1, rotArc);
+        if (cd > maxKinematicDisp) maxKinematicDisp = cd;
+      }
     }
     const u = this._gpuStepUniforms;
     u.dt = this.fixedDt;
@@ -6930,6 +7015,9 @@ export class NedoWorld implements World {
     u.hasAnimatedLaplacian = hasAnimatedLaplacian;
     u.needAnimRestShapeUpdate = hasAnyAnimated && this.animRestDirty;
     u.hasAnyPinned = hasAnyPinned;
+    u.hasMovedPinsOrColliders = hasMovedPinsOrColliders;
+    u.maxKinematicDisp = maxKinematicDisp;
+    u.estMaxSpeed = this.ballisticSpeedFloor;
     u.aabbPad = Math.max(this.contact.queryRadius, maxBodyContactRadius) + 0.05;
     u.sleepingEnabled = this.sleepingCfg.enabled;
     u.sleepSpeedThreshold = this.sleepingCfg.speedThreshold;
@@ -7069,6 +7157,14 @@ export class NedoWorld implements World {
     this.renderExportStale = !exportRender;
     if (stepUniforms.needAnimRestShapeUpdate && isLastBatch) {
       this.animRestDirty = false;
+    }
+    if (isLastBatch) {
+      this.stepPinsMoved = false;
+      this.stepPinMaxDisp = 0;
+      if (this.ballisticSpeedFloor > 0) {
+        this.ballisticSpeedFloor *= Math.exp(-0.4 * count * this.fixedDt);
+        if (this.ballisticSpeedFloor < 0.1) this.ballisticSpeedFloor = 0;
+      }
     }
     for (let i = 0; i < this.bodies.length; i++) {
       const b = this.bodies[i];
@@ -7863,14 +7959,20 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       }
     }
 
-    const preloadGroups =
-      options.preloadPipelines === 'all'
-        ? 'all'
-        : options.preloadPipelines
-          ? options.preloadPipelines
-          : options.rigid
-            ? (['rigid'] as PipelineGroupName[])
-            : undefined;
+    let preloadGroups: readonly PipelineGroupName[] | 'all' | undefined;
+    if (options.preloadPipelines === 'all') {
+      preloadGroups = 'all';
+    } else if (options.preloadPipelines) {
+      preloadGroups = options.preloadPipelines;
+    } else {
+      // Automatically compile enabled feature pipelines in parallel with core pipelines during createWorld()
+      // so the first simulation step never stalls synchronously on the main thread.
+      const autoGroups: PipelineGroupName[] = [];
+      if (options.contact?.selfContact !== false) autoGroups.push('selfContact');
+      if (options.contact?.analyticSurfaceContact === true) autoGroups.push('analyticSurface');
+      if (options.rigid) autoGroups.push('rigid');
+      preloadGroups = autoGroups.length > 0 ? autoGroups : undefined;
+    }
 
     gpu =
       backend === 'webgpu' && device

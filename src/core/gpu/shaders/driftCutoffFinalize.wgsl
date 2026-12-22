@@ -1,7 +1,8 @@
 // 1-thread distance-bucket cutoff finalizer writing active pair counts and indirect workgroup args
 // using exact min(2 * D_max, W_rel) relative-drift bound + world-scale separation slack.
-// Separate bind group from driftCutoff.wgsl so indirectArgs is never writable in indirect-dispatched passes.
-// Storage buffers: 2 (<= 8 WebGPU baseline limit).
+// Reuses cached (dBound, sc) from datCommit -> refreshFlag[3..11] / counters[86..87] to avoid
+// redundant per-iteration vertex drift passes. Dispatched indirectly via ctrlIndirectArgs (0 WGs when 0 pairs!).
+// Storage buffers: 3 (<= 8 WebGPU baseline limit).
 
 struct DriftCutoffParams {
   numVerts: u32,
@@ -22,6 +23,7 @@ var<private> BUCKET_FRACS: array<f32, 16> = array<f32, 16>(
 @group(0) @binding(0) var<uniform> params: DriftCutoffParams;
 @group(0) @binding(1) var<storage, read_write> counters: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read_write> indirectArgs: array<u32>;
+@group(0) @binding(3) var<storage, read_write> refreshFlag: array<atomic<u32>>;
 
 fn is_finite_f32(x: f32) -> bool {
   return (x == x) && (abs(x) < 1e30);
@@ -32,7 +34,7 @@ fn ord_u32_to_f32(o: u32) -> f32 {
   return bitcast<f32>(o ^ mask);
 }
 
-fn reset_drift_slots() {
+fn reset_counter_drift_slots() {
   atomicStore(&counters[68u], 0u);
   atomicStore(&counters[69u], 0u);
   atomicStore(&counters[78u], 0x3f800000u); // 1.0
@@ -45,12 +47,49 @@ fn reset_drift_slots() {
   atomicStore(&counters[85u], 0u);
 }
 
-fn compute_drift_bound() -> vec2<f32> {
-  // Returns (dBound, worldScale)
-  let dMax = sqrt(max(bitcast<f32>(atomicLoad(&counters[68u])), 0.0));
-  var dBound = 2.0 * dMax;
-  let sc = max(1.0, bitcast<f32>(atomicLoad(&counters[78u])));
+fn reset_refresh_drift_slots() {
+  atomicStore(&refreshFlag[3u], 0u);
+  atomicStore(&refreshFlag[4u], 0xffffffffu);
+  atomicStore(&refreshFlag[5u], 0xffffffffu);
+  atomicStore(&refreshFlag[6u], 0xffffffffu);
+  atomicStore(&refreshFlag[7u], 0u);
+  atomicStore(&refreshFlag[8u], 0u);
+  atomicStore(&refreshFlag[9u], 0u);
+  atomicStore(&refreshFlag[10u], 0x3f800000u); // 1.0
+  atomicStore(&refreshFlag[11u], 0u);
+}
+
+fn consume_refresh_drift_or_cached() -> vec2<f32> {
+  // Prefer fresh per-iteration drift written by datCommit (refreshFlag[3..11]);
+  // otherwise use fallback reduce_drift_contact (counters[79]) or cached (dBound, sc) in counters[86..87].
+  if (atomicLoad(&refreshFlag[11u]) != 0u) {
+    let dMax = sqrt(max(bitcast<f32>(atomicLoad(&refreshFlag[3u])), 0.0));
+    var dBound = 2.0 * dMax;
+    let sc = max(1.0, bitcast<f32>(atomicLoad(&refreshFlag[10u])));
+    let lx = atomicLoad(&refreshFlag[4u]);
+    let ly = atomicLoad(&refreshFlag[5u]);
+    let lz = atomicLoad(&refreshFlag[6u]);
+    let hx = atomicLoad(&refreshFlag[7u]);
+    let hy = atomicLoad(&refreshFlag[8u]);
+    let hz = atomicLoad(&refreshFlag[9u]);
+    if (hx >= lx && hy >= ly && hz >= lz) {
+      let wx = ord_u32_to_f32(hx) - ord_u32_to_f32(lx);
+      let wy = ord_u32_to_f32(hy) - ord_u32_to_f32(ly);
+      let wz = ord_u32_to_f32(hz) - ord_u32_to_f32(lz);
+      let wRel = sqrt(max(0.0, wx * wx + wy * wy + wz * wz));
+      if (is_finite_f32(wRel) && wRel < dBound) {
+        dBound = wRel;
+      }
+    }
+    reset_refresh_drift_slots();
+    atomicStore(&counters[86u], bitcast<u32>(dBound));
+    atomicStore(&counters[87u], bitcast<u32>(sc));
+    return vec2<f32>(dBound, sc);
+  }
   if (atomicLoad(&counters[79u]) != 0u) {
+    let dMax = sqrt(max(bitcast<f32>(atomicLoad(&counters[68u])), 0.0));
+    var dBound = 2.0 * dMax;
+    let sc = max(1.0, bitcast<f32>(atomicLoad(&counters[78u])));
     let lx = atomicLoad(&counters[80u]);
     let ly = atomicLoad(&counters[81u]);
     let lz = atomicLoad(&counters[82u]);
@@ -66,7 +105,12 @@ fn compute_drift_bound() -> vec2<f32> {
         dBound = wRel;
       }
     }
+    atomicStore(&counters[86u], bitcast<u32>(dBound));
+    atomicStore(&counters[87u], bitcast<u32>(sc));
+    return vec2<f32>(dBound, sc);
   }
+  let dBound = bitcast<f32>(atomicLoad(&counters[86u]));
+  let sc = max(1.0, bitcast<f32>(atomicLoad(&counters[87u])));
   return vec2<f32>(dBound, sc);
 }
 
@@ -87,7 +131,8 @@ fn finalize_contact_cutoff() {
   let vtTotal = min(atomicLoad(&counters[0u]), params.vtCap);
   let eeTotal = min(atomicLoad(&counters[1u]), params.eeCap);
   if (vtTotal == 0u && eeTotal == 0u) {
-    reset_drift_slots();
+    reset_counter_drift_slots();
+    reset_refresh_drift_slots();
     atomicStore(&counters[70u], 0u);
     atomicStore(&counters[71u], 0u);
     atomicStore(&counters[74u], 0u);
@@ -97,10 +142,10 @@ fn finalize_contact_cutoff() {
     return;
   }
 
-  let ds = compute_drift_bound();
+  let ds = consume_refresh_drift_or_cached();
   let dBound = ds.x;
   let sc = ds.y;
-  reset_drift_slots();
+  reset_counter_drift_slots();
   let eps = max(1e-6, 4.0 * 1.1920929e-7 * sc);
   let cutoff = (params.contactRadius + dBound) * 1.002 + max(1e-4, 68.0 * eps + 1e-5 * sc);
   let k = bucket_cutoff_idx(cutoff, params.queryRadius);
@@ -125,7 +170,7 @@ fn finalize_dat_cutoff() {
   let vtTotal = min(atomicLoad(&counters[0u]), params.vtCap);
   let eeTotal = min(atomicLoad(&counters[1u]), params.eeCap);
   if (vtTotal == 0u && eeTotal == 0u) {
-    reset_drift_slots();
+    atomicStore(&counters[69u], 0u);
     atomicStore(&counters[72u], 0u);
     atomicStore(&counters[73u], 0u);
     atomicStore(&counters[76u], 0u);
@@ -139,19 +184,21 @@ fn finalize_dat_cutoff() {
   }
 
   let s2Bits = atomicLoad(&counters[69u]);
-  let ds = compute_drift_bound();
+  let dispSc = max(1.0, bitcast<f32>(atomicLoad(&counters[78u])));
+  atomicStore(&counters[69u], 0u);
+  atomicStore(&counters[78u], 0x3f800000u);
+  let ds = consume_refresh_drift_or_cached();
   let dBound = ds.x;
-  let sc = ds.y;
   let sMax = sqrt(max(bitcast<f32>(s2Bits), 0.0));
-  reset_drift_slots();
+  let scEff = max(ds.y, dispSc);
 
   var vtActive = 0u;
   var eeActive = 0u;
   var k = 0u;
   // Exact zero-motion skip: if maxDispSq == 0 across all active surface vertices, DAT fractions stay 1.0 identically!
   if (s2Bits != 0u) {
-    let eps = max(1e-6, 4.0 * 1.1920929e-7 * sc);
-    let cutoff = (dBound + 2.0 * sMax) * 1.002 + max(2e-4, 68.0 * eps + 1e-5 * sc);
+    let eps = max(1e-6, 4.0 * 1.1920929e-7 * scEff);
+    let cutoff = (dBound + 2.0 * sMax) * 1.002 + max(2e-4, 68.0 * eps + 1e-5 * scEff);
     k = bucket_cutoff_idx(cutoff, params.queryRadius);
     vtActive = min(atomicLoad(&counters[36u + k]), vtTotal);
     eeActive = min(atomicLoad(&counters[52u + k]), eeTotal);

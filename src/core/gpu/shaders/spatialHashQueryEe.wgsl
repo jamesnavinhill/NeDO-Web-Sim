@@ -7,19 +7,24 @@ fn is_2x2x2(cLo: vec3<i32>, cHi: vec3<i32>) -> bool {
   return d.x >= 0 && d.y >= 0 && d.z >= 0 && d.x <= 1 && d.y <= 1 && d.z <= 1;
 }
 
+var<workgroup> smBuckets: array<atomic<u32>, 16>;
+
 var<private> BUCKET_FRACS: array<f32, 16> = array<f32, 16>(
   0.00, 0.10, 0.15, 0.20, 0.25, 0.30, 0.36, 0.42,
   0.48, 0.54, 0.60, 0.66, 0.72, 0.78, 0.85, 0.92,
 );
 
 fn dist_bucket(d2: f32, queryRadius: f32) -> u32 {
-  let d = sqrt(max(d2, 0.0));
   let rScale = queryRadius * 1.002;
   var b = 0u;
-  if (d >= BUCKET_FRACS[b + 8u] * rScale + 2e-5) { b = b + 8u; }
-  if (d >= BUCKET_FRACS[b + 4u] * rScale + 2e-5) { b = b + 4u; }
-  if (d >= BUCKET_FRACS[b + 2u] * rScale + 2e-5) { b = b + 2u; }
-  if (d >= BUCKET_FRACS[b + 1u] * rScale + 2e-5) { b = b + 1u; }
+  let t8 = BUCKET_FRACS[b + 8u] * rScale + 2e-5;
+  if (d2 >= t8 * t8) { b = b + 8u; }
+  let t4 = BUCKET_FRACS[b + 4u] * rScale + 2e-5;
+  if (d2 >= t4 * t4) { b = b + 4u; }
+  let t2 = BUCKET_FRACS[b + 2u] * rScale + 2e-5;
+  if (d2 >= t2 * t2) { b = b + 2u; }
+  let t1 = BUCKET_FRACS[b + 1u] * rScale + 2e-5;
+  if (d2 >= t1 * t1) { b = b + 1u; }
   return b;
 }
 
@@ -165,15 +170,13 @@ fn test_ee_pair(
     let eLo = min(e0, e1);
     let eHi = max(e0, e1);
     eePairs[slot] = vec2<u32>(eLo, (eHi & 0x0fffffffu) | (bucket << 28u));
-    atomicAdd(&counters[20u + bucket], 1u);
+    atomicAdd(&smBuckets[bucket], 1u);
   } else {
     atomicAdd(&counters[3], 1u);
   }
 }
 
-@compute @workgroup_size(64)
-fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let e0 = gid.x;
+fn run_query_ee(e0: u32) {
   if (e0 >= params.numEdges) { return; }
 
   let oBase = params.offsetsBase;
@@ -304,5 +307,27 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w1 = hashOrder[row * 2u + 1u];
     if (w1.x < lo0Exp.x || w1.y < lo0Exp.y || w1.z < lo0Exp.z) { continue; }
     test_ee_pair(e0, ea, p, q, e1, rSq, allowSelf, e0Body, e0Inactive, e0Filter, bitcast<u32>(w1.w), filtLo, filtHi);
+  }
+}
+
+@compute @workgroup_size(64)
+fn query_ee(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let lane = lid.x;
+  if (lane < 16u) {
+    atomicStore(&smBuckets[lane], 0u);
+  }
+  workgroupBarrier();
+
+  run_query_ee(gid.x);
+
+  workgroupBarrier();
+  if (lane < 16u) {
+    let c = atomicLoad(&smBuckets[lane]);
+    if (c > 0u) {
+      atomicAdd(&counters[20u + lane], c);
+    }
   }
 }

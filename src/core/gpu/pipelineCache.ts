@@ -105,6 +105,7 @@ export interface CorePipelines {
   bglPredict: GPUBindGroupLayout;
   bglGather: GPUBindGroupLayout;
   bglNnReduce: GPUBindGroupLayout;
+  bglDatCommit: GPUBindGroupLayout;
   bglExport: GPUBindGroupLayout;
   bglVertexPatch: GPUBindGroupLayout;
   pPredict: GPUComputePipeline;
@@ -124,6 +125,7 @@ export interface CorePipelines {
   pNnProposeDatInit: GPUComputePipeline;
   pDatInit: GPUComputePipeline;
   pDatCommit: GPUComputePipeline;
+  pDatCommitFast: GPUComputePipeline;
   pExportPack: GPUComputePipeline;
   pExportNormals: GPUComputePipeline;
   pExportNormalize: GPUComputePipeline;
@@ -162,7 +164,8 @@ export interface TetPipelines {
 export interface SelfContactPipelines {
   bglPrefixSum: GPUBindGroupLayout;
   bglHashBuild: GPUBindGroupLayout;
-  bglIndirectCtrl: GPUBindGroupLayout;
+  bglIndirectRefresh: GPUBindGroupLayout;
+  bglIndirectFinalize: GPUBindGroupLayout;
   bglCondUtils: GPUBindGroupLayout;
   bglDatPinSweep: GPUBindGroupLayout;
   bglBucketCompact: GPUBindGroupLayout;
@@ -190,10 +193,8 @@ export interface SelfContactPipelines {
   pCondCopyVec4: GPUComputePipeline;
   pBucketScatterVt: GPUComputePipeline;
   pBucketScatterEe: GPUComputePipeline;
-  pDriftResetContact: GPUComputePipeline;
   pDriftReduceContact: GPUComputePipeline;
   pDriftFinalizeContact: GPUComputePipeline;
-  pDriftResetDat: GPUComputePipeline;
   pDriftReduceDat: GPUComputePipeline;
   pDriftFinalizeDat: GPUComputePipeline;
 }
@@ -308,6 +309,23 @@ function getMod(device: GPUDevice, entry: DeviceCacheEntry, label: string, code:
   return mod;
 }
 
+function mkBglEntries(
+  device: GPUDevice,
+  label: string,
+  entries: readonly { binding: number; type: GPUBufferBindingType }[],
+): { bgl: GPUBindGroupLayout; pl: GPUPipelineLayout } {
+  const bgl = device.createBindGroupLayout({
+    label,
+    entries: entries.map(({ binding, type }) => ({
+      binding,
+      visibility: GPUShaderStage.COMPUTE,
+      buffer: { type },
+    })),
+  });
+  const pl = device.createPipelineLayout({ label: `${label}:pl`, bindGroupLayouts: [bgl] });
+  return { bgl, pl };
+}
+
 function mkBgl(
   device: GPUDevice,
   label: string,
@@ -381,6 +399,10 @@ export async function getCorePipelinesAsync(
       'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage',
       'read-only-storage',
     ]);
+    const datCommitLayout = mkBgl(device, 'bgl-datCommit', [
+      'uniform', 'read-only-storage', 'storage', 'read-only-storage', 'read-only-storage',
+      'read-only-storage', 'storage', 'storage', 'storage',
+    ]);
     const expLayout = mkBgl(device, 'bgl-export', [
       'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'read-only-storage',
       'storage', 'storage', 'storage', 'read-only-storage',
@@ -412,6 +434,7 @@ export async function getCorePipelinesAsync(
       pNnProposeDatInit,
       pDatInit,
       pDatCommit,
+      pDatCommitFast,
       pExportPack,
       pExportNormals,
       pExportNormalize,
@@ -440,7 +463,8 @@ export async function getCorePipelinesAsync(
       mkAsync(device, entry, 'nnProposeCommitNoDat', nnProposeCommitNoDatWgsl, 'nn_propose_commit_nodat'),
       mkAsync(device, entry, 'nnProposeDatInit', nnProposeDatInitWgsl, 'nn_propose_dat_init'),
       mkAsync(device, entry, 'datInit', datInitWgsl, 'dat_init'),
-      mkAsync(device, entry, 'datCommit', datCommitWgsl, 'dat_apply_commit'),
+      mkAsync(device, entry, 'datCommit', datCommitWgsl, 'dat_apply_commit', datCommitLayout.pl),
+      mkAsync(device, entry, 'datCommit', datCommitWgsl, 'dat_apply_commit_fast', datCommitLayout.pl),
       mkAsync(device, entry, 'renderExport', renderExportWgsl, 'export_pack_pos_and_zero_norm', expLayout.pl),
       mkAsync(device, entry, 'renderExport', renderExportWgsl, 'export_accum_face_normals', expLayout.pl),
       mkAsync(device, entry, 'renderExport', renderExportWgsl, 'export_normalize_normals', expLayout.pl),
@@ -458,6 +482,7 @@ export async function getCorePipelinesAsync(
       bglPredict: predictLayout.bgl,
       bglGather: gatherLayout.bgl,
       bglNnReduce: nnRedLayout.bgl,
+      bglDatCommit: datCommitLayout.bgl,
       bglExport: expLayout.bgl,
       bglVertexPatch: patchLayout.bgl,
       pPredict,
@@ -477,6 +502,7 @@ export async function getCorePipelinesAsync(
       pNnProposeDatInit,
       pDatInit,
       pDatCommit,
+      pDatCommitFast,
       pExportPack,
       pExportNormals,
       pExportNormalize,
@@ -659,8 +685,15 @@ export function getSelfContactPipelinesSync(device: GPUDevice): SelfContactPipel
   const hashLayout = mkBgl(device, 'bgl-hashBuild', [
     'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage', 'storage', 'storage',
   ]);
-  const indLayout = mkBgl(device, 'bgl-indirectCtrl', [
-    'uniform', 'storage', 'storage', 'storage', 'storage', 'storage',
+  const indRefreshLayout = mkBgl(device, 'bgl-indirectRefresh', [
+    'uniform', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage',
+  ]);
+  const indFinalizeLayout = mkBglEntries(device, 'bgl-indirectFinalize', [
+    { binding: 0, type: 'uniform' },
+    { binding: 1, type: 'storage' },
+    { binding: 2, type: 'storage' },
+    { binding: 3, type: 'storage' },
+    { binding: 7, type: 'storage' },
   ]);
   const utilLayout = mkBgl(device, 'bgl-condUtils', [
     'uniform', 'storage', 'read-only-storage', 'storage',
@@ -675,12 +708,13 @@ export function getSelfContactPipelinesSync(device: GPUDevice): SelfContactPipel
     'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage',
   ]);
   const driftFinalizeLayout = mkBgl(device, 'bgl-driftFinalize', [
-    'uniform', 'storage', 'storage',
+    'uniform', 'storage', 'storage', 'storage',
   ]);
   const built: SelfContactPipelines = {
     bglPrefixSum: scanLayout.bgl,
     bglHashBuild: hashLayout.bgl,
-    bglIndirectCtrl: indLayout.bgl,
+    bglIndirectRefresh: indRefreshLayout.bgl,
+    bglIndirectFinalize: indFinalizeLayout.bgl,
     bglCondUtils: utilLayout.bgl,
     bglDatPinSweep: pinSweepLayout.bgl,
     bglBucketCompact: compactLayout.bgl,
@@ -702,16 +736,14 @@ export function getSelfContactPipelinesSync(device: GPUDevice): SelfContactPipel
     pDatPinSweepVt: mkSync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_vt', pinSweepLayout.pl),
     pDatPinSweepEe: mkSync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_ee', pinSweepLayout.pl),
     pDatPinSweepApply: mkSync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_apply', pinSweepLayout.pl),
-    pIndirectRefresh: mkSync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'prepare_refresh_indirect', indLayout.pl),
-    pIndirectFinalizePairs: mkSync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'finalize_pair_indirect', indLayout.pl),
+    pIndirectRefresh: mkSync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'prepare_refresh_indirect', indRefreshLayout.pl),
+    pIndirectFinalizePairs: mkSync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'finalize_pair_indirect', indFinalizeLayout.pl),
     pCondZeroU32: mkSync(device, entry, 'condUtils', condUtilsWgsl, 'cond_zero_u32', utilLayout.pl),
     pCondCopyVec4: mkSync(device, entry, 'condUtils', condUtilsWgsl, 'cond_copy_vec4', utilLayout.pl),
     pBucketScatterVt: mkSync(device, entry, 'hashBucketCompact', hashBucketCompactWgsl, 'bucket_scatter_vt', compactLayout.pl),
     pBucketScatterEe: mkSync(device, entry, 'hashBucketCompact', hashBucketCompactWgsl, 'bucket_scatter_ee', compactLayout.pl),
-    pDriftResetContact: mkSync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reset_drift_contact', driftReduceLayout.pl),
     pDriftReduceContact: mkSync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reduce_drift_contact', driftReduceLayout.pl),
     pDriftFinalizeContact: mkSync(device, entry, 'driftCutoffFinalize', driftCutoffFinalizeWgsl, 'finalize_contact_cutoff', driftFinalizeLayout.pl),
-    pDriftResetDat: mkSync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reset_drift_disp_dat', driftReduceLayout.pl),
     pDriftReduceDat: mkSync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reduce_drift_disp_dat', driftReduceLayout.pl),
     pDriftFinalizeDat: mkSync(device, entry, 'driftCutoffFinalize', driftCutoffFinalizeWgsl, 'finalize_dat_cutoff', driftFinalizeLayout.pl),
   };
@@ -728,8 +760,15 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
     const hashLayout = mkBgl(device, 'bgl-hashBuild', [
       'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage', 'storage', 'storage',
     ]);
-    const indLayout = mkBgl(device, 'bgl-indirectCtrl', [
-      'uniform', 'storage', 'storage', 'storage', 'storage', 'storage',
+    const indRefreshLayout = mkBgl(device, 'bgl-indirectRefresh', [
+      'uniform', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage', 'storage',
+    ]);
+    const indFinalizeLayout = mkBglEntries(device, 'bgl-indirectFinalize', [
+      { binding: 0, type: 'uniform' },
+      { binding: 1, type: 'storage' },
+      { binding: 2, type: 'storage' },
+      { binding: 3, type: 'storage' },
+      { binding: 7, type: 'storage' },
     ]);
     const utilLayout = mkBgl(device, 'bgl-condUtils', [
       'uniform', 'storage', 'read-only-storage', 'storage',
@@ -744,7 +783,7 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage',
     ]);
     const driftFinalizeLayout = mkBgl(device, 'bgl-driftFinalize', [
-      'uniform', 'storage', 'storage',
+      'uniform', 'storage', 'storage', 'storage',
     ]);
     const [
       pScanSingle2048,
@@ -769,10 +808,8 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       pCondCopyVec4,
       pBucketScatterVt,
       pBucketScatterEe,
-      pDriftResetContact,
       pDriftReduceContact,
       pDriftFinalizeContact,
-      pDriftResetDat,
       pDriftReduceDat,
       pDriftFinalizeDat,
     ] = await Promise.all([
@@ -792,23 +829,22 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       mkAsync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_vt', pinSweepLayout.pl),
       mkAsync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_ee', pinSweepLayout.pl),
       mkAsync(device, entry, 'datPinSweep', datPinSweepWgsl, 'dat_pin_sweep_apply', pinSweepLayout.pl),
-      mkAsync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'prepare_refresh_indirect', indLayout.pl),
-      mkAsync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'finalize_pair_indirect', indLayout.pl),
+      mkAsync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'prepare_refresh_indirect', indRefreshLayout.pl),
+      mkAsync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'finalize_pair_indirect', indFinalizeLayout.pl),
       mkAsync(device, entry, 'condUtils', condUtilsWgsl, 'cond_zero_u32', utilLayout.pl),
       mkAsync(device, entry, 'condUtils', condUtilsWgsl, 'cond_copy_vec4', utilLayout.pl),
       mkAsync(device, entry, 'hashBucketCompact', hashBucketCompactWgsl, 'bucket_scatter_vt', compactLayout.pl),
       mkAsync(device, entry, 'hashBucketCompact', hashBucketCompactWgsl, 'bucket_scatter_ee', compactLayout.pl),
-      mkAsync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reset_drift_contact', driftReduceLayout.pl),
       mkAsync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reduce_drift_contact', driftReduceLayout.pl),
       mkAsync(device, entry, 'driftCutoffFinalize', driftCutoffFinalizeWgsl, 'finalize_contact_cutoff', driftFinalizeLayout.pl),
-      mkAsync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reset_drift_disp_dat', driftReduceLayout.pl),
       mkAsync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reduce_drift_disp_dat', driftReduceLayout.pl),
       mkAsync(device, entry, 'driftCutoffFinalize', driftCutoffFinalizeWgsl, 'finalize_dat_cutoff', driftFinalizeLayout.pl),
     ]);
     entry.selfContact = {
       bglPrefixSum: scanLayout.bgl,
       bglHashBuild: hashLayout.bgl,
-      bglIndirectCtrl: indLayout.bgl,
+      bglIndirectRefresh: indRefreshLayout.bgl,
+      bglIndirectFinalize: indFinalizeLayout.bgl,
       bglCondUtils: utilLayout.bgl,
       bglDatPinSweep: pinSweepLayout.bgl,
       bglBucketCompact: compactLayout.bgl,
@@ -836,10 +872,8 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       pCondCopyVec4,
       pBucketScatterVt,
       pBucketScatterEe,
-      pDriftResetContact,
       pDriftReduceContact,
       pDriftFinalizeContact,
-      pDriftResetDat,
       pDriftReduceDat,
       pDriftFinalizeDat,
     };

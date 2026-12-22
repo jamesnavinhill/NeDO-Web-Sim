@@ -146,8 +146,8 @@ async function main(): Promise<void> {
       speedThreshold: 0.002,
       quietTime: 1.5,
     },
+    preloadPipelines: ['tet', 'selfContact', 'skinning', 'telemetry'],
   });
-  await world.warmPipelines(['tet', 'selfContact', 'skinning', 'telemetry']);
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.02, 12);

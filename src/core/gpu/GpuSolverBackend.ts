@@ -162,6 +162,9 @@ export interface GpuStepUniforms {
   hasAnimatedLaplacian: boolean;
   needAnimRestShapeUpdate?: boolean;
   hasAnyPinned?: boolean;
+  hasMovedPinsOrColliders?: boolean;
+  maxKinematicDisp?: number;
+  estMaxSpeed?: number;
   aabbPad: number;
   sleepingEnabled: boolean;
   sleepSpeedThreshold?: number;
@@ -297,6 +300,8 @@ interface TopologyResources {
   eePairs: GPUBuffer;
   counters: GPUBuffer;
   indirectArgs: GPUBuffer;
+  finalizeGateArgs: GPUBuffer;
+  ctrlIndirectArgs: GPUBuffer;
   // DAT buffers
   dispBuf: GPUBuffer;
   fractionsU32: GPUBuffer;
@@ -409,6 +414,7 @@ interface TopologyResources {
   bgDatCommitRetry: GPUBindGroup;
   bgIndirectForce: GPUBindGroup | null;
   bgIndirectCond: GPUBindGroup | null;
+  bgIndirectFinalize: GPUBindGroup | null;
   bgUtilZeroHash: GPUBindGroup | null;
   bgUtilCopyRefPos: GPUBindGroup | null;
   bgBucketCompact: GPUBindGroup | null;
@@ -468,9 +474,10 @@ export class GpuSolverBackend {
   private encodeRetiredPrev: GPUBuffer[] = [];
   private lastEncodeRetiredEncoder: GPUCommandEncoder | null = null;
 
-  // Reusable non-blocking 16-byte overflow monitor staging buffer (at most 1 in flight)
+  // Reusable non-blocking 32-byte overflow + maxSpeed + NaN monitor staging buffer (at most 1 in flight)
   private overflowStagingBuf: GPUBuffer;
   private overflowPollInFlight = false;
+  private observedMaxSpeed = 0;
 
   // Persistent reusable readback & diagnostics staging buffers (zero alloc on sequential reads)
   private readbackStagingBuf: GPUBuffer | null = null;
@@ -531,7 +538,7 @@ export class GpuSolverBackend {
     });
     this.overflowStagingBuf = device.createBuffer({
       label: 'nedo-overflow-monitor',
-      size: 24,
+      size: 32,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
 
@@ -973,8 +980,12 @@ export class GpuSolverBackend {
     initCounters[80] = 0xffffffff;
     initCounters[81] = 0xffffffff;
     initCounters[82] = 0xffffffff;
+    initCounters[87] = 0x3f800000; // saved sc = 1.0
     const counters = mkData('counters', initCounters);
     const indirectArgs = mkBuf('indirectArgs', 64 * 4, GPUBufferUsage.INDIRECT);
+    const initCtrl = new Uint32Array([0, 1, 1, 0]);
+    const finalizeGateArgs = mkData('finalizeGateArgs', initCtrl, GPUBufferUsage.INDIRECT);
+    const ctrlIndirectArgs = mkData('ctrlIndirectArgs', initCtrl, GPUBufferUsage.INDIRECT);
 
     // DAT buffers
     const dispBuf = mkBuf('dispBuf', N * 16);
@@ -1132,9 +1143,9 @@ export class GpuSolverBackend {
 
     const bgDatInitPredict = bg(c.pDatInit, [uDatInitPredict, candPin, proposed, analyticColliders, dispBuf, fractionsU32, bodyCull]);
     const bgDatInitIter = bg(c.pDatInit, [uDatInitIter, candPin, proposed, analyticColliders, dispBuf, fractionsU32, bodyCull]);
-    const bgDatCommitIter = bg(c.pDatCommit, [uDatCommitIter, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
-    const bgDatCommitInit = bg(c.pDatCommit, [uDatCommitInit, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
-    const bgDatCommitRetry = bg(c.pDatCommit, [uDatCommitRetry, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
+    const bgDatCommitIter = bgL(c.bglDatCommit, [uDatCommitIter, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
+    const bgDatCommitInit = bgL(c.bglDatCommit, [uDatCommitInit, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
+    const bgDatCommitRetry = bgL(c.bglDatCommit, [uDatCommitRetry, refPos, candPin, dispBuf, fractionsU32, rawGrad, histGrad, histUpd, refreshFlag]);
 
     const bgExport = bgL(c.bglExport, [uExport, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32, candPin]);
     const bgExportForce = bgL(c.bglExport, [uExportForce, posMass, velCurr, surfFaces, tets, packedPos, packedNormU32, diagU32, candPin]);
@@ -1171,7 +1182,7 @@ export class GpuSolverBackend {
       faceCenters, faceOrder, faceHashMeta,
       edgeCenters, edgeOrder, edgeHashMeta,
       hashCounts, hashOffsets, hashBlockSums,
-      vtPairsRaw, eePairsRaw, vtPairs, eePairs, counters, indirectArgs,
+      vtPairsRaw, eePairsRaw, vtPairs, eePairs, counters, indirectArgs, finalizeGateArgs, ctrlIndirectArgs,
       dispBuf, fractionsU32, refPos, refreshFlag, surfDatCorr: null, pinDatCorr: null,
       surfColPairs: null, surfColIndirect: null, surfColCap,
       analyticColliders, analyticCapacity, springsBuf, springsCapacity, stitchesBuf, stitchesCapacity,
@@ -1192,7 +1203,7 @@ export class GpuSolverBackend {
       bgDatInitPredict, bgDatInitIter, bgDatTet, bgDatVt: null, bgDatEe: null,
       bgDatPinSweepVtRetry: null, bgDatPinSweepEeRetry: null, bgDatPinSweepVtFinal: null, bgDatPinSweepEeFinal: null,
       bgDatCommitIter, bgDatCommitInit, bgDatCommitRetry,
-      bgIndirectForce: null, bgIndirectCond: null,
+      bgIndirectForce: null, bgIndirectCond: null, bgIndirectFinalize: null,
       bgUtilZeroHash: null, bgUtilCopyRefPos: null, bgBucketCompact: null, bgDriftReduce: null, bgDriftFinalize: null,
       bgExport, bgExportForce, bgVertexPatch, bgReduceBodyAabbs, bgCullBodyBroadphase, bgApplyBroadphaseWake,
       bgWakeNeighbors, bgAnalyticSurfaceCull: null, bgAnalyticSurfaceGrad: null,
@@ -1351,7 +1362,7 @@ export class GpuSolverBackend {
     r.bgQueryEe = bg(sp.pQueryEe, [r.uQueryEe, r.candPin, r.surfEdges, r.hashOffsets, r.edgeOrder, r.eeFilterRowPtr, r.eeFilterColIdx, r.eePairsRaw, r.counters]);
     r.bgBucketCompact = bgL(sp.bglBucketCompact, [r.uBucketCompact, r.vtPairsRaw, r.eePairsRaw, r.vtPairs, r.eePairs, r.counters]);
     r.bgDriftReduce = bgL(sp.bglDriftReduce, [r.uDriftCutoff, r.candPin, r.refPos, r.dispBuf, r.counters]);
-    r.bgDriftFinalize = bgL(sp.bglDriftFinalize, [r.uDriftCutoff, r.counters, r.indirectArgs]);
+    r.bgDriftFinalize = bgL(sp.bglDriftFinalize, [r.uDriftCutoff, r.counters, r.indirectArgs, r.refreshFlag]);
     if (!r.pinDatCorr) {
       r.pinDatCorr = createStorageBuffer(dev, 'pinDatCorr', Math.max(1, r.numVerts) * 6 * 4);
       r.allBuffers.push(r.pinDatCorr);
@@ -1362,8 +1373,22 @@ export class GpuSolverBackend {
     r.bgDatPinSweepEeRetry = bgL(sp.bglDatPinSweep, [r.uDatPinSweepRetry, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.pinDatCorr, r.proposed]);
     r.bgDatPinSweepVtFinal = bgL(sp.bglDatPinSweep, [r.uDatPinSweepFinal, r.candPin, r.dispBuf, r.surfFaces, r.vtPairs, r.counters, r.pinDatCorr, r.proposed]);
     r.bgDatPinSweepEeFinal = bgL(sp.bglDatPinSweep, [r.uDatPinSweepFinal, r.candPin, r.dispBuf, r.surfEdges, r.eePairs, r.counters, r.pinDatCorr, r.proposed]);
-    r.bgIndirectForce = bgL(sp.bglIndirectCtrl, [r.uIndirectForce, r.refreshFlag, r.counters, r.indirectArgs, r.faceHashMeta, r.edgeHashMeta]);
-    r.bgIndirectCond = bgL(sp.bglIndirectCtrl, [r.uIndirectCond, r.refreshFlag, r.counters, r.indirectArgs, r.faceHashMeta, r.edgeHashMeta]);
+    r.bgIndirectForce = bgL(sp.bglIndirectRefresh, [
+      r.uIndirectForce, r.refreshFlag, r.counters, r.indirectArgs, r.faceHashMeta, r.edgeHashMeta, r.finalizeGateArgs, r.ctrlIndirectArgs,
+    ]);
+    r.bgIndirectCond = bgL(sp.bglIndirectRefresh, [
+      r.uIndirectCond, r.refreshFlag, r.counters, r.indirectArgs, r.faceHashMeta, r.edgeHashMeta, r.finalizeGateArgs, r.ctrlIndirectArgs,
+    ]);
+    r.bgIndirectFinalize = dev.createBindGroup({
+      layout: sp.bglIndirectFinalize,
+      entries: [
+        { binding: 0, resource: { buffer: r.uIndirectCond } },
+        { binding: 1, resource: { buffer: r.refreshFlag } },
+        { binding: 2, resource: { buffer: r.counters } },
+        { binding: 3, resource: { buffer: r.indirectArgs } },
+        { binding: 7, resource: { buffer: r.ctrlIndirectArgs } },
+      ],
+    });
     r.bgUtilZeroHash = bgL(sp.bglCondUtils, [r.uUtilHashCells, r.hashCounts, r.candPin, r.refPos]);
     r.bgUtilCopyRefPos = bgL(sp.bglCondUtils, [r.uUtilVerts, r.hashCounts, r.candPin, r.refPos]);
     r.selfContactBound = true;
@@ -1836,7 +1861,7 @@ export class GpuSolverBackend {
   }
 
   /**
-   * Encode the 24-byte GPU overflow + NaN + collider-cull-overflow monitor copy into an existing command encoder if idle.
+   * Encode the 28-byte GPU overflow + maxSpeed + NaN + collider-cull-overflow monitor copy into an existing encoder if idle.
    * Call `finishOverflowPollAsync()` immediately after submitting that encoder.
    */
   encodeOverflowCopyIfIdle(encoder: GPUCommandEncoder): { vtCap: number; eeCap: number } | null {
@@ -1844,8 +1869,8 @@ export class GpuSolverBackend {
     const r = this.res;
     this.overflowPollInFlight = true;
     encoder.copyBufferToBuffer(r.counters, 0, this.overflowStagingBuf, 0, 16);
-    encoder.copyBufferToBuffer(r.diagU32, 8, this.overflowStagingBuf, 16, 4);
-    encoder.copyBufferToBuffer(r.refreshFlag, 8, this.overflowStagingBuf, 20, 4);
+    encoder.copyBufferToBuffer(r.diagU32, 4, this.overflowStagingBuf, 16, 8); // [4]=maxSpeedBits, [5]=nanDetected
+    encoder.copyBufferToBuffer(r.refreshFlag, 8, this.overflowStagingBuf, 24, 4); // [6]=cullOverflow
     return { vtCap: r.vtCap, eeCap: r.eeCap };
   }
 
@@ -1861,20 +1886,26 @@ export class GpuSolverBackend {
     ) => void,
   ): void {
     this.overflowStagingBuf
-      .mapAsync(GPUMapMode.READ, 0, 24)
+      .mapAsync(GPUMapMode.READ, 0, 28)
       .then(() => {
         if (this.disposed) {
           this.overflowStagingBuf.unmap();
           this.overflowPollInFlight = false;
           return;
         }
-        const u32 = new Uint32Array(this.overflowStagingBuf.getMappedRange(0, 24));
+        const raw = this.overflowStagingBuf.getMappedRange(0, 28);
+        const u32 = new Uint32Array(raw);
+        const f32 = new Float32Array(raw);
         const vtOv = u32[2];
         const eeOv = u32[3];
-        const nanDetected = u32[4] !== 0;
-        const cullOv = u32[5];
+        const maxSpd = f32[4];
+        const nanDetected = u32[5] !== 0;
+        const cullOv = u32[6];
         this.overflowStagingBuf.unmap();
         this.overflowPollInFlight = false;
+        if (Number.isFinite(maxSpd) && maxSpd >= 0) {
+          this.observedMaxSpeed = maxSpd;
+        }
         if (vtOv > 0 || eeOv > 0 || nanDetected) {
           onResult(vtOv, eeOv, caps.vtCap, caps.eeCap, nanDetected, cullOv);
         }
@@ -2376,10 +2407,10 @@ export class GpuSolverBackend {
     pass.setBindGroup(0, r.bgUtilCopyRefPos!);
     pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
 
-    // 9. Compute 16-bucket prefix sums + indirect pair workgroup counts (1 thread)
+    // 9. Compute 16-bucket prefix sums + contact cutoff + indirect pair workgroup counts (gated 0 WGs when no refresh & no drift!)
     pass.setPipeline(sp.pIndirectFinalizePairs);
-    pass.setBindGroup(0, r.bgIndirectCond!);
-    pass.dispatchWorkgroups(1);
+    pass.setBindGroup(0, r.bgIndirectFinalize!);
+    pass.dispatchWorkgroupsIndirect(r.finalizeGateArgs, 0);
 
     // 10. Scatter raw distance-tagged VT/EE pairs into 16 contiguous distance buckets (GPU no-op if no refresh)
     pass.setBindGroup(0, r.bgBucketCompact!);
@@ -2573,15 +2604,14 @@ export class GpuSolverBackend {
         }
       }
       // Distance-bucket cutoff for DAT on primary sweeps (skips snapshot pairs guaranteed gap > d_bound + 2*S_max).
-      // Dispatched indirectly via indirectArgs[51..53] so scenes with 0 pairs pay zero drift-reduction work!
-      // Conditional retry sweeps already have exact refresh-gated indirectArgs[45..50] from finalize_pair_indirect.
+      // Both passes are dispatched indirectly (0 WGs when 0 pairs!) and reuse cached (dBound, sc) from datCommit.
       if (!conditionalOnPrevRefresh) {
         pass.setBindGroup(0, r.bgDriftReduce!);
         pass.setPipeline(sp.pDriftReduceDat);
         pass.dispatchWorkgroupsIndirect(r.indirectArgs, 51 * 4);
         pass.setBindGroup(0, r.bgDriftFinalize!);
         pass.setPipeline(sp.pDriftFinalizeDat);
-        pass.dispatchWorkgroups(1);
+        pass.dispatchWorkgroupsIndirect(r.ctrlIndirectArgs, 0);
       }
 
       pass.setPipeline(sp.pDatVt);
@@ -2593,7 +2623,7 @@ export class GpuSolverBackend {
       pass.dispatchWorkgroupsIndirect(r.indirectArgs, conditionalOnPrevRefresh ? 48 * 4 : 42 * 4);
     }
 
-    pass.setPipeline(c.pDatCommit);
+    pass.setPipeline(useSelfContact ? c.pDatCommit : c.pDatCommitFast);
     pass.setBindGroup(0, writeHistory ? r.bgDatCommitIter : (pinSweepMode === 'retry' ? r.bgDatCommitRetry : r.bgDatCommitInit));
     if (conditionalOnPrevRefresh) {
       pass.dispatchWorkgroupsIndirect(r.indirectArgs, 12 * 4);
@@ -2774,8 +2804,22 @@ export class GpuSolverBackend {
         }
       }
       if (cfg.dat) {
-        const predictSweeps = (doSelf && exactRefresh) ? 6 : 1;
-        const runPinSweep = doSelf && ((cfg.hasAnyPinned ?? true) || cfg.numAnalyticColliders > 0);
+        // Adaptive predict sweep budget: 3 sweeps cover (residual + 1 full budget sphere + tail) in normal motion,
+        // scaling seamlessly up to 6 sweeps whenever kinematic motion, reset/impulse velocity, or live GPU maxSpeed
+        // exceeds 0.85 * budgetR per substep — giving locked 60 FPS on normal scenes AND exact 6-sweep ballistic parity!
+        let predictSweeps = 1;
+        if (doSelf && exactRefresh) {
+          const budgetR = 0.5 * cfg.datGamma * cfg.queryRadius;
+          const estSpeed = Math.max(cfg.estMaxSpeed ?? 0, this.observedMaxSpeed);
+          const estDisp = Math.max(cfg.maxKinematicDisp ?? 0, estSpeed * cfg.dt);
+          if (budgetR > 1e-6 && estDisp > 0.85 * budgetR) {
+            predictSweeps = Math.min(6, Math.max(3, Math.ceil(estDisp / (0.75 * budgetR)) + 2));
+          } else {
+            predictSweeps = 3;
+          }
+        }
+        const runPinSweep =
+          doSelf && ((cfg.hasMovedPinsOrColliders ?? true) || doAnalyticSurface);
         for (let sw = 0; sw < predictSweeps; sw++) {
           const pinSweepMode = runPinSweep ? (sw < predictSweeps - 1 ? 'retry' : 'final') : 'none';
           this.encodeDatProject(pass, false, doSelf, sw > 0, false, exactRefresh, cfg.tetInversionGuard, doAnalyticSurface, sw === 0, pinSweepMode);
@@ -2879,15 +2923,18 @@ export class GpuSolverBackend {
           // 6. Dynamic VT & EE self/inter-body contact & friction (distance-bucketed indirect dispatch!)
           if (selfP && (cfg.clothContactStiffness > 0 || (res.hasAnimatedBodies && cfg.bodyContactStiffness > 0))) {
             // In dat-exact mode, finalize_pair_indirect ALREADY updated contact cutoff counters[70..71] &
-            // indirectArgs[33..38] from datCommit's tracked max drift (refreshFlag[3]) with zero extra dispatches!
-            // In substep/!dat modes, refresh contact cutoff on iter > 0 (iter == 0 was just computed by finalize_pair_indirect).
+            // indirectArgs[33..38] from datCommit's tracked drift (refreshFlag[3..11]) with zero extra dispatches!
+            // In substep mode with dat=true, datCommit ALREADY wrote refreshFlag[3..11], so only the 1-thread
+            // gated finalize_contact_cutoff is needed (zero vertex-reduction dispatch!). Only dat=false runs reduce_drift_contact.
             if ((!cfg.dat || !exactRefresh) && iter > 0) {
-              pass.setBindGroup(0, res.bgDriftReduce!);
-              pass.setPipeline(selfP.pDriftReduceContact);
-              pass.dispatchWorkgroupsIndirect(res.indirectArgs, 51 * 4);
+              if (!cfg.dat) {
+                pass.setBindGroup(0, res.bgDriftReduce!);
+                pass.setPipeline(selfP.pDriftReduceContact);
+                pass.dispatchWorkgroupsIndirect(res.indirectArgs, 51 * 4);
+              }
               pass.setBindGroup(0, res.bgDriftFinalize!);
               pass.setPipeline(selfP.pDriftFinalizeContact);
-              pass.dispatchWorkgroups(1);
+              pass.dispatchWorkgroupsIndirect(res.ctrlIndirectArgs, 0);
             }
 
             pass.setPipeline(selfP.pContactVt);

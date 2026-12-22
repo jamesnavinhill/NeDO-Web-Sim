@@ -1,7 +1,9 @@
 // GPU-resident indirect dispatch control for zero-stall conditional spatial-hash refresh,
 // 16-bucket distance partitioning with exact W_rel relative-drift cutoffs, and pair-count-driven
 // contact, DAT & drift-reduction passes (supports adaptive 2048 / 32768 hash tiers).
-// Storage buffers: 5 (<= 8 WebGPU baseline limit).
+// Uses separate `finalizeGateArgs` and `ctrlIndirectArgs` DAG buffers so 1-thread control passes
+// skip completely (0 workgroups) whenever no refresh/drift update or no active pairs exist.
+// Storage buffers: <= 7 per entry point (<= 8 WebGPU baseline limit).
 
 struct IndirectParams {
   numVerts: u32,
@@ -44,7 +46,7 @@ fn bucket_cutoff_idx(cutoff: f32, queryRadius: f32) -> u32 {
   return k;
 }
 
-// indirectArgs layout (each entry = 3 u32s = (x, y, z) for dispatchWorkgroupsIndirect, 54 u32s used / 64 allocated):
+// indirectArgs layout (54 u32s used / 64 allocated):
 //   [0..2]   = vtPairWg           (ceil(min(vtCount, vtCap) / 64), 1, 1)
 //   [3..5]   = eePairWg           (ceil(min(eeCount, eeCap) / 64), 1, 1)
 //   [6..8]   = refreshFaceWg      (ceil(numFaces / 64) if refresh else 0)
@@ -53,9 +55,9 @@ fn bucket_cutoff_idx(cutoff: f32, queryRadius: f32) -> u32 {
 //   [15..17] = refreshScanWg      (small: (2,1,1), large: (128,2,1) if refresh else (0,1,1))
 //   [18..20] = refreshScan1Wg     ((1,2,1) if refresh else (0,1,1))
 //   [21..23] = refreshClearWg     ((2*hashCells/128, 1, 1) if refresh else (0,1,1))
-//   [24..26] = refreshVtPairWg    (vtPairWg if refresh just ran else 0 -> gates scatter & DAT retries!)
-//   [27..29] = refreshEePairWg    (eePairWg if refresh just ran else 0 -> gates scatter & DAT retries!)
-//   [30..32] = refreshTetWg       (ceil(numTets / 64) if refresh else 0 -> gates inactive tet DAT retries!)
+//   [24..26] = refreshVtPairWg    (vtPairWg if refresh just ran else 0 -> gates scatter & pinSweep retries)
+//   [27..29] = refreshEePairWg    (eePairWg if refresh just ran else 0 -> gates scatter & pinSweep retries)
+//   [30..32] = refreshTetWg       (ceil(numTets / 64) if refresh else 0 -> gates inactive tet DAT retries)
 //   [33..35] = activeContactVtWg  (distance-bucket-pruned VT workgroups for energyContactVt)
 //   [36..38] = activeContactEeWg  (distance-bucket-pruned EE workgroups for energyContactEe)
 //   [39..41] = activeDatVtWg      (distance-bucket-pruned VT workgroups for datTruncateVt)
@@ -65,11 +67,13 @@ fn bucket_cutoff_idx(cutoff: f32, queryRadius: f32) -> u32 {
 //   [51..53] = activeDriftVertWg  (ceil(numVerts / 64) iff vtCount + eeCount > 0 else 0 -> gates driftCutoff!)
 
 @group(0) @binding(0) var<uniform> params: IndirectParams;
-@group(0) @binding(1) var<storage, read_write> refreshFlag: array<u32>;   // length 16 u32s
-@group(0) @binding(2) var<storage, read_write> counters: array<u32>;      // length 96 u32s
-@group(0) @binding(3) var<storage, read_write> indirectArgs: array<u32>;  // length 64 u32s
+@group(0) @binding(1) var<storage, read_write> refreshFlag: array<u32>;      // length 16 u32s
+@group(0) @binding(2) var<storage, read_write> counters: array<u32>;         // length 96 u32s ([86]=savedDBound, [87]=savedSc)
+@group(0) @binding(3) var<storage, read_write> indirectArgs: array<u32>;     // length 64 u32s
 @group(0) @binding(4) var<storage, read_write> faceHashMeta: array<u32>;
 @group(0) @binding(5) var<storage, read_write> edgeHashMeta: array<u32>;
+@group(0) @binding(6) var<storage, read_write> finalizeGateArgs: array<u32>; // 4 u32s: gates finalize_pair_indirect (never bound by it!)
+@group(0) @binding(7) var<storage, read_write> ctrlIndirectArgs: array<u32>; // 4 u32s: gates pDriftFinalizeDat/Contact (never bound by them!)
 
 fn reset_refresh_drift() {
   refreshFlag[3u] = 0u;
@@ -94,6 +98,8 @@ fn reset_counter_drift() {
   counters[83u] = 0u;
   counters[84u] = 0u;
   counters[85u] = 0u;
+  counters[86u] = 0u;          // saved dBound = 0.0
+  counters[87u] = 0x3f800000u; // saved sc = 1.0
 }
 
 @compute @workgroup_size(1)
@@ -103,6 +109,7 @@ fn prepare_refresh_indirect() {
   refreshFlag[0u] = 0u;
   if (!anyHash) {
     reset_refresh_drift();
+    refreshFlag[12u] = 0u;
     counters[0u] = 0u;
     counters[1u] = 0u;
     for (var b = 4u; b < 78u; b = b + 1u) {
@@ -114,6 +121,8 @@ fn prepare_refresh_indirect() {
       indirectArgs[s + 1u] = 1u;
       indirectArgs[s + 2u] = 1u;
     }
+    finalizeGateArgs[0u] = 0u; finalizeGateArgs[1u] = 1u; finalizeGateArgs[2u] = 1u;
+    ctrlIndirectArgs[0u] = 0u; ctrlIndirectArgs[1u] = 1u; ctrlIndirectArgs[2u] = 1u;
     return;
   }
   if (doRefresh) {
@@ -135,6 +144,7 @@ fn prepare_refresh_indirect() {
     }
     indirectArgs[21u] = clearWg; indirectArgs[22u] = 1u; indirectArgs[23u] = 1u;
     indirectArgs[30u] = tetWg; indirectArgs[31u] = 1u; indirectArgs[32u] = 1u;
+    finalizeGateArgs[0u] = 1u; finalizeGateArgs[1u] = 1u; finalizeGateArgs[2u] = 1u;
 
     reset_refresh_drift();
     counters[0u] = 0u;
@@ -148,11 +158,22 @@ fn prepare_refresh_indirect() {
       edgeHashMeta[m] = 0u;
     }
   } else {
-    for (var s = 6u; s < 33u; s = s + 3u) {
-      indirectArgs[s] = 0u;
-      indirectArgs[s + 1u] = 1u;
-      indirectArgs[s + 2u] = 1u;
-    }
+    indirectArgs[6u] = 0u;
+    indirectArgs[9u] = 0u;
+    indirectArgs[12u] = 0u;
+    indirectArgs[15u] = 0u;
+    indirectArgs[18u] = 0u;
+    indirectArgs[21u] = 0u;
+    indirectArgs[24u] = 0u;
+    indirectArgs[27u] = 0u;
+    indirectArgs[30u] = 0u;
+    // Also clear conditional DAT retry slots directly so skipping finalize_pair_indirect stays exact!
+    indirectArgs[45u] = 0u;
+    indirectArgs[48u] = 0u;
+
+    let anyPairs = (counters[0u] > 0u) || (counters[1u] > 0u);
+    let needFinalize = anyPairs && (refreshFlag[11u] != 0u);
+    finalizeGateArgs[0u] = select(0u, 1u, needFinalize);
   }
 }
 
@@ -174,6 +195,10 @@ fn finalize_pair_indirect() {
   indirectArgs[51u] = select(0u, vertWg, anyPairs);
   indirectArgs[52u] = 1u;
   indirectArgs[53u] = 1u;
+  ctrlIndirectArgs[0u] = select(0u, 1u, anyPairs);
+  ctrlIndirectArgs[1u] = 1u;
+  ctrlIndirectArgs[2u] = 1u;
+  refreshFlag[12u] = select(0u, 1u, anyPairs);
 
   let didRefresh = indirectArgs[12u] != 0u;
   if (didRefresh) {
@@ -201,12 +226,15 @@ fn finalize_pair_indirect() {
   }
 
   // Update distance-bucket contact cutoff directly from datCommit's tracked per-iteration
-  // (D_max, W_rel, sc) in refreshFlag[3..11]: zero extra contact drift-reduction dispatches in dat-exact mode!
+  // (D_max, W_rel, sc) in refreshFlag[3..11] and cache (dBound, sc) in counters[86..87]
+  // so subsequent pDriftReduceDat only needs maxDispSq (1 float, 1 atomic)!
   if (!anyPairs) {
     counters[70u] = 0u;
     counters[71u] = 0u;
     counters[74u] = 0u;
     counters[75u] = 0u;
+    counters[86u] = 0u;
+    counters[87u] = 0x3f800000u;
     indirectArgs[33u] = 0u; indirectArgs[34u] = 1u; indirectArgs[35u] = 1u;
     indirectArgs[36u] = 0u; indirectArgs[37u] = 1u; indirectArgs[38u] = 1u;
     reset_refresh_drift();
@@ -233,6 +261,8 @@ fn finalize_pair_indirect() {
         }
       }
     }
+    counters[86u] = bitcast<u32>(dBound);
+    counters[87u] = bitcast<u32>(sc);
     reset_refresh_drift();
     let eps = max(1e-6, 4.0 * 1.1920929e-7 * sc);
     let cutoff = (params.contactRadius + dBound) * 1.002 + max(1e-4, 68.0 * eps + 1e-5 * sc);

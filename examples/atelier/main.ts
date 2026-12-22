@@ -115,8 +115,8 @@ async function main(): Promise<void> {
       bodyContactRadius: 0.004,
       bodyContactStiffness: 3000,
     },
+    preloadPipelines: ['cloth', 'selfContact', 'skinning', 'telemetry'],
   });
-  await world.warmPipelines(['cloth', 'selfContact', 'skinning', 'telemetry']);
 
   world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0, friction: 0.8, label: 'floor' });
   const formColliders: Collider[] = FORM_PARTS.map((p) => world.addCollider(partDescriptor(p)));
