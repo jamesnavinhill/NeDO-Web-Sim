@@ -552,6 +552,8 @@ function animate(dt: number) {
 
 ## 7. Checkpoint Format & Reproducible Conversion Workflow
 
+- **Load-on-demand weight assets:** the Vite library build explicitly opts `.nedw` URLs out of asset inlining and uses relative output URLs. Default consumers do not download opt-in or rigid weights; keep `dist/assets/` with direct ESM deployments. The package check verifies all exported asset URLs and file presence.
+
 - **Offline Conversion Script**: `scripts/convert-checkpoint.py` (pure Python 3 stdlib, zero PyTorch/pickle execution!):
   1. Verifies the selected known checkpoint's input `.pt` SHA-256 (Dec 5: `2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`; Dec 8: `5df65e05d5b5f9247aa3b35abc78bd22505d395375afcaa14f8263476f85762a`). Use `--checkpoint 2026-12-08` to convert Dec 8; unknown identifiers are rejected even with `--no-verify-sha256`.
   2. Parses `archive/data.pkl` opcodes via `pickletools.genops` to extract exact tensor names, shapes, strides, and storage IDs (`0..23`) plus `config.network`.

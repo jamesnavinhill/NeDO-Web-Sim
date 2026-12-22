@@ -1,22 +1,25 @@
 import { parseNedoWeights, type ParsedNedoWeights } from '../core/weights.ts';
 
+// Vite library mode inlines assets by default, ignoring assetsInlineLimit.
+// Explicitly keep all checkpoint binaries separately fetchable on demand.
+
 export const WEIGHTS_2026_12_08_FP32_URL = new URL(
-  '../../assets/weights/nedo-2026-12-08.fp32.nedw',
+  '../../assets/weights/nedo-2026-12-08.fp32.nedw?no-inline',
   import.meta.url,
 );
 
 export const WEIGHTS_2026_12_08_FP16_URL = new URL(
-  '../../assets/weights/nedo-2026-12-08.fp16.nedw',
+  '../../assets/weights/nedo-2026-12-08.fp16.nedw?no-inline',
   import.meta.url,
 );
 
 export const WEIGHTS_2026_12_05_FP32_URL = new URL(
-  '../../assets/weights/nedo-2026-12-05.fp32.nedw',
+  '../../assets/weights/nedo-2026-12-05.fp32.nedw?no-inline',
   import.meta.url,
 );
 
 export const WEIGHTS_2026_12_05_FP16_URL = new URL(
-  '../../assets/weights/nedo-2026-12-05.fp16.nedw',
+  '../../assets/weights/nedo-2026-12-05.fp16.nedw?no-inline',
   import.meta.url,
 );
 
@@ -24,22 +27,22 @@ export const DEFAULT_WEIGHTS_FP32_URL = WEIGHTS_2026_12_05_FP32_URL;
 export const DEFAULT_WEIGHTS_FP16_URL = WEIGHTS_2026_12_05_FP16_URL;
 
 export const RIGID_WEIGHTS_FP32_URL = new URL(
-  '../../assets/weights/nedo-rigid-pr8.fp32.nedw',
+  '../../assets/weights/nedo-rigid-pr8.fp32.nedw?no-inline',
   import.meta.url,
 );
 
 export const RIGID_WEIGHTS_FP16_URL = new URL(
-  '../../assets/weights/nedo-rigid-pr8.fp16.nedw',
+  '../../assets/weights/nedo-rigid-pr8.fp16.nedw?no-inline',
   import.meta.url,
 );
 
 export const LOCAL_DEFORMABLE_WEIGHTS_FP32_URL = new URL(
-  '../../assets/weights/nedo-deformable-local-pr8.fp32.nedw',
+  '../../assets/weights/nedo-deformable-local-pr8.fp32.nedw?no-inline',
   import.meta.url,
 );
 
 export const LOCAL_DEFORMABLE_WEIGHTS_FP16_URL = new URL(
-  '../../assets/weights/nedo-deformable-local-pr8.fp16.nedw',
+  '../../assets/weights/nedo-deformable-local-pr8.fp16.nedw?no-inline',
   import.meta.url,
 );
 

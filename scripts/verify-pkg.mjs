@@ -61,9 +61,30 @@ try {
       loadWeights20261208,
       loadRigidWeights,
       loadLocalDeformableWeights,
+      DEFAULT_WEIGHTS_FP32_URL,
+      DEFAULT_WEIGHTS_FP16_URL,
+      WEIGHTS_2026_12_08_FP32_URL,
+      WEIGHTS_2026_12_08_FP16_URL,
+      RIGID_WEIGHTS_FP32_URL,
+      RIGID_WEIGHTS_FP16_URL,
+      LOCAL_DEFORMABLE_WEIGHTS_FP32_URL,
+      LOCAL_DEFORMABLE_WEIGHTS_FP16_URL,
     } from 'nedo-web-sim/weights';
     import { createWebGLReadbackBridge } from 'nedo-web-sim/webgl';
     import { countTriangleIntersections } from 'nedo-web-sim/testing';
+
+    // Dist should contain load-on-demand checkpoint assets, not megabytes of
+    // unrelated base64 weights embedded in every consumer's JS module.
+    const weightUrls = [DEFAULT_WEIGHTS_FP32_URL, DEFAULT_WEIGHTS_FP16_URL,
+      WEIGHTS_2026_12_08_FP32_URL, WEIGHTS_2026_12_08_FP16_URL,
+      RIGID_WEIGHTS_FP32_URL, RIGID_WEIGHTS_FP16_URL,
+      LOCAL_DEFORMABLE_WEIGHTS_FP32_URL, LOCAL_DEFORMABLE_WEIGHTS_FP16_URL];
+    if (weightUrls.some((url) => url.protocol !== 'file:' || !url.pathname.endsWith('.nedw'))) {
+      throw new Error('Expected separate packaged .nedw asset URLs');
+    }
+    if (new Set(weightUrls.map((url) => url.href)).size !== weightUrls.length) throw new Error('Duplicate checkpoint URLs');
+    const fs = await import('node:fs/promises');
+    for (const url of weightUrls) await fs.access(url);
 
     const w = await loadDefaultWeights('fp32');
     if (w.paramCount !== 113574) throw new Error('Unexpected paramCount: ' + w.paramCount);

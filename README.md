@@ -473,7 +473,7 @@ renderer.setAnimationLoop(() => {
 
 ### 7. Selecting Model Weights & Precision
 
-Deformable (`NeDO`) and rigid (`NeDORigid`) simulation use separate pretrained `.nedw` checkpoints, both selectable independently via `createWorld()` and `nedo-web-sim/weights`:
+Deformable (`NeDO`) and rigid (`NeDORigid`) simulation use separate pretrained `.nedw` checkpoints, both selectable independently via `createWorld()` and `nedo-web-sim/weights`: The library build emits each checkpoint as a separate relative asset, fetched only when selected. When hosting the built ESM files directly, retain the accompanying `dist/assets/` directory.
 
 ```ts
 import { createWorld } from 'nedo-web-sim';
