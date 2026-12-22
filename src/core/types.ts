@@ -1191,7 +1191,7 @@ export interface AnimatedBody extends DeformableBody {
   setTargetStiffness(stiffness: number): void;
   /** Updates membrane / Laplacian regularization stiffness in N/m live without topology rebuild. */
   setMembraneStiffness(stiffness: number): void;
-  /** Switches regularization mode (`'membrane' | 'laplacian' | 'none'`) live without topology rebuild. */
+  /** Switches regularization mode (`'membrane' | 'laplacian' | 'none'`) live without topology rebuild. Membrane rest data also refreshes on pin changes and re-enabling the body. */
   setRegularization(mode: AnimatedBodyRegularization): void;
   /** Updates surface friction coefficient against garments live without topology rebuild. */
   setFriction(friction: number): void;
