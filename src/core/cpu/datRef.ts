@@ -352,9 +352,12 @@ export function evalSelfContactGradientsCpu(
   frictionSmooth: number,
   edgeEps: number,
   gradOut: Float32Array,
+  masses?: Float32Array,
+  contactRadii?: Float32Array,
+  bodyRadius = radius,
+  bodyStiffness = stiffness,
 ): void {
-  if (stiffness <= 0) return;
-  const rSq = radius * radius;
+  if (stiffness <= 0 && bodyStiffness <= 0) return;
 
   // VT pairs
   for (let pIdx = 0; pIdx < snapshot.vtCount; pIdx++) {
@@ -363,6 +366,16 @@ export function evalSelfContactGradientsCpu(
     const t0 = surfFaces[fId * 4];
     const t1 = surfFaces[fId * 4 + 1];
     const t2 = surfFaces[fId * 4 + 2];
+
+    const isCross = masses !== undefined && (masses[vId] < 0 || masses[t0] < 0);
+    const k = isCross ? bodyStiffness : stiffness;
+    if (k <= 0) continue;
+    let r = isCross ? bodyRadius : radius;
+    if (isCross && contactRadii) {
+      const rCustom = Math.max(contactRadii[vId], contactRadii[t0]);
+      if (rCustom > 0) r = Math.max(r, rCustom);
+    }
+    const rSq = r * r;
 
     const px = cand[vId * 3], py = cand[vId * 3 + 1], pz = cand[vId * 3 + 2];
     const ax = cand[t0 * 3], ay = cand[t0 * 3 + 1], az = cand[t0 * 3 + 2];
@@ -377,10 +390,10 @@ export function evalSelfContactGradientsCpu(
     const cl = triangleClosestPoint(ax, ay, az, bx, by, bz, cx, cy, cz, px, py, pz);
     const sepX = px - cl.x, sepY = py - cl.y, sepZ = pz - cl.z;
     const dist = Math.hypot(sepX, sepY, sepZ);
-    if (dist <= SMALL_LEN_EPS || dist >= radius) continue;
+    if (dist <= SMALL_LEN_EPS || dist >= r) continue;
 
     const nx = sepX / dist, ny = sepY / dist, nz = sepZ / dist;
-    const { load } = evalContactPotential(dist, radius, stiffness);
+    const { load } = evalContactPotential(dist, r, k);
 
     const w0 = 1.0, w1 = -cl.u, w2 = -cl.v, w3 = -cl.w;
     const relX = w0 * (px - prev[vId * 3]) + w1 * (ax - prev[t0 * 3]) + w2 * (bx - prev[t1 * 3]) + w3 * (cx - prev[t2 * 3]);
@@ -406,6 +419,16 @@ export function evalSelfContactGradientsCpu(
     const a0 = surfEdges[e0 * 2], a1 = surfEdges[e0 * 2 + 1];
     const b0 = surfEdges[e1 * 2], b1 = surfEdges[e1 * 2 + 1];
 
+    const isCross = masses !== undefined && (masses[a0] < 0 || masses[b0] < 0);
+    const k = isCross ? bodyStiffness : stiffness;
+    if (k <= 0) continue;
+    let r = isCross ? bodyRadius : radius;
+    if (isCross && contactRadii) {
+      const rCustom = Math.max(contactRadii[a0], contactRadii[b0]);
+      if (rCustom > 0) r = Math.max(r, rCustom);
+    }
+    const rSq = r * r;
+
     const pa0x = cand[a0 * 3], pa0y = cand[a0 * 3 + 1], pa0z = cand[a0 * 3 + 2];
     const pa1x = cand[a1 * 3], pa1y = cand[a1 * 3 + 1], pa1z = cand[a1 * 3 + 2];
     const pb0x = cand[b0 * 3], pb0y = cand[b0 * 3 + 1], pb0z = cand[b0 * 3 + 2];
@@ -418,10 +441,10 @@ export function evalSelfContactGradientsCpu(
 
     const cl = closestEdgeEdge(pa0x, pa0y, pa0z, pa1x, pa1y, pa1z, pb0x, pb0y, pb0z, pb1x, pb1y, pb1z, edgeEps);
     const dist = Math.hypot(cl.sepX, cl.sepY, cl.sepZ);
-    if (dist <= SMALL_LEN_EPS || dist >= radius) continue;
+    if (dist <= SMALL_LEN_EPS || dist >= r) continue;
 
     const nx = cl.sepX / dist, ny = cl.sepY / dist, nz = cl.sepZ / dist;
-    const { load } = evalContactPotential(dist, radius, stiffness);
+    const { load } = evalContactPotential(dist, r, k);
 
     const w0 = 1.0 - cl.s, w1 = cl.s, w2 = cl.t - 1.0, w3 = -cl.t;
     const relX = w0 * (pa0x - prev[a0 * 3]) + w1 * (pa1x - prev[a1 * 3]) + w2 * (pb0x - prev[b0 * 3]) + w3 * (pb1x - prev[b1 * 3]);

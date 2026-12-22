@@ -112,7 +112,8 @@ fn reduce_body_telemetry(
     let gv = vOff + i;
     let pm = posMass[gv];
     let p = pm.xyz;
-    let m = pm.w;
+    let isAnim = pm.w < 0.0;
+    let m = select(pm.w, 1.0, isAnim);
 
     com = com + m * p;
     massSum = massSum + m;
@@ -124,10 +125,10 @@ fn reduce_body_telemetry(
       let spd2 = dot(v, v);
       let spd = sqrt(spd2);
       mom = mom + m * v;
-      ke = ke + 0.5 * m * spd2;
+      ke = ke + select(0.5 * m * spd2, 0.0, isAnim);
       maxSpd = max(maxSpd, spd);
 
-      if (params.numColliders > 0u && params.bodyContactStiffness > 0.0) {
+      if (!isAnim && params.numColliders > 0u && params.bodyContactStiffness > 0.0) {
         let bFilter = range.w;
         let bGroup = bFilter & 0xffffu;
         let bMask = bFilter >> 16u;
@@ -188,8 +189,9 @@ fn reduce_body_telemetry(
     let ml = smMaxLoad[0];
     let ct = smContact[0];
     let invM = select(0.0, 1.0 / cm.w, cm.w > 1e-12);
+    let isAnimBody = (vCnt > 0u) && (posMass[vOff].w < 0.0);
     let base = b * 5u;
-    outTelemetry[base + 0u] = vec4<f32>(cm.xyz * invM, cm.w);
+    outTelemetry[base + 0u] = vec4<f32>(cm.xyz * invM, select(cm.w, 0.0, isAnimBody));
     outTelemetry[base + 1u] = vec4<f32>(vk.xyz * invM, vk.w);
     outTelemetry[base + 2u] = vec4<f32>(select(vec3<f32>(0.0), ms.xyz, vCnt > 0u), ms.w);
     outTelemetry[base + 3u] = vec4<f32>(select(vec3<f32>(0.0), ml.xyz, vCnt > 0u), ml.w);

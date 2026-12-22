@@ -6,10 +6,10 @@
 
 ## Subpath Exports
 
-- `nedo-web-sim`: `createWorld`, `probeCapabilities`, `ClothPresets`, `SoftBodyPresets`, `createClothGrid`, `createTetBox`, `createTetSphere`, `validateClothMesh`, `validateTetMesh`, `weldSurfaceMesh`, `computeBarycentricEmbedding`, `createTetSurfaceSocket`, `createClothSurfaceSocket`, `sampleSurfaceSocket`, error classes (`MeshValidationError`, `ConfigValidationError`, `WebGPUUnavailableError`, `DeviceLostError`).
-- `nedo-web-sim/three`: `createThreeBinding`, `createThreeRigidBinding`, `createThreeSyncGroup`, `getWebGPUDevice`, `isThreeWebGPURenderer`, `createGeometryFromCloth`, `createGeometryFromTetMesh` (optional peer dep `three >= 0.180.0`).
+- `nedo-web-sim`: `createWorld`, `probeCapabilities`, `ClothPresets`, `SoftBodyPresets`, `createClothGrid`, `createTetBox`, `createTetSphere`, `validateClothMesh`, `validateTetMesh`, `weldSurfaceMesh`, `computeBarycentricEmbedding`, `createTetSurfaceSocket`, `createClothSurfaceSocket`, `sampleSurfaceSocket`, deformable animated body types (`AnimatedBody`, `AnimatedBodyDescriptor`, `AnimatedBodyRegularization`, `SurfaceAttachmentDescriptor`, `SurfaceAttachmentHandle`), rigid/joint types (`JointMimicDescriptor`), error classes (`MeshValidationError`, `ConfigValidationError`, `WebGPUUnavailableError`, `DeviceLostError`).
+- `nedo-web-sim/three`: `createThreeBinding` (supports `ClothBody`, `SoftBody`, and `AnimatedBody`), `createThreeRigidBinding`, `createThreeSyncGroup`, `getWebGPUDevice`, `isThreeWebGPURenderer`, `createGeometryFromCloth`, `createGeometryFromTetMesh` (optional peer dep `three >= 0.180.0`).
 - `nedo-web-sim/webgl`: `AsyncReadbackBridge`, `createWebGLReadbackBridge` (non-blocking 3-slot `MAP_READ` ring for raw WebGL2 / Canvas).
-- `nedo-web-sim/weights`: `loadDefaultWeights`, `loadRigidWeights`, `loadLocalDeformableWeights` (exported `.nedw` v2 artifact; `createWorld({ weights })` requires `modelKind === 'deformable-v1'`), and bundled `.nedw` URLs (`DEFAULT_WEIGHTS_{FP32,FP16}_URL`, `RIGID_WEIGHTS_{FP32,FP16}_URL`, `LOCAL_DEFORMABLE_WEIGHTS_{FP32,FP16}_URL`).
+- `nedo-web-sim/weights`: `loadDefaultWeights` (`2026-12-05`, default), `loadWeights20261208` (opt-in `2026-12-08` checkpoint), `loadRigidWeights`, `loadLocalDeformableWeights` (exported `.nedw` v2 artifact; `createWorld({ weights })` requires `modelKind === 'deformable-v1'`), and bundled `.nedw` URLs (`DEFAULT_WEIGHTS_{FP32,FP16}_URL`, `WEIGHTS_2026_12_08_{FP32,FP16}_URL`, `RIGID_WEIGHTS_{FP32,FP16}_URL`, `LOCAL_DEFORMABLE_WEIGHTS_{FP32,FP16}_URL`).
 - `nedo-web-sim/testing`: CPU reference solver & `countTriangleIntersections` / tet-inversion diagnostics.
 
 ## Pick Your Configuration (Task → Exact Settings)
@@ -18,8 +18,9 @@
 | --- | :---: | :---: | --- |
 | **Static cloth drape / curtains** | `1/300` | `5` | `precision: 'auto'`, `contact: { refreshMode: 'dat-exact' }`, `weldSurfaceMesh()` + `renderToSim` |
 | **Animated character / avatar clothing** | `1/180` | `4–5` | `kinematicInterpolation: true`, `contact: { refreshMode: 'dat-exact', analyticSurfaceContact: true, bodyContactRadius: 0.008–0.01, queryRadius: 0.014, restExclusionRadius: 0.016 }`, `~2,000–2,500` sim verts, `createThreeSyncGroup` |
+| **Deformable animated character skin + tight garment** | `1/180` | `5` | `world.addAnimatedBody({ positions, triangles, targetStiffness, regularization: 'membrane' })`, `animBody.setTargetPositions(targets)` + `world.addSurfaceAttachment(...)`, `kinematicInterpolation: true`, `preloadPipelines: ['cloth', 'selfContact', 'animatedBody', 'skinning']` |
 | **Volumetric soft body + high-res skin** | `1/300` | `5` | `contact: { refreshMode: 'substep', tetInversionGuard: true }`, `selfContact: false` on convex solids, `computeBarycentricEmbedding()` + `normalMode: 'recompute'` or `'cofactor'` |
-| **Articulated rigid + two-way coupling** | `1/240` | `6` (`rigid.iterations: 10`) | `rigid: { iterations: 10 }`, `preloadPipelines: ['rigid', 'cloth', ...]`, `createThreeRigidBinding()` |
+| **Articulated rigid + mimic joints + two-way coupling** | `1/240` | `6` (`rigid.iterations: 10`) | `rigid: { iterations: 10 }`, optional `mimic: { joint, multiplier, offset }` on `revolute`/`prismatic`, `preloadPipelines: ['rigid', 'cloth', ...]`, `createThreeRigidBinding()` |
 | **Many pooled bodies (10–40+)** | `1/240` | `5` | One shared `World`, `enabled: false` pool, `body.setEnabled(true)` + `body.reset()`, `sleeping: { enabled: true }`, `createThreeSyncGroup({ autoUpdateBounds: true })` |
 | **Three.js `WebGLRenderer`** | `1/300` | `5` | Omit `device` in `createWorld()`; `createThreeBinding()` auto-uses `'webgl-async-ring'` (1-frame async latency) |
 
@@ -49,7 +50,7 @@
 9. **Use one `World` for all interacting bodies; isolate `solverGroup` across distinct materials/layers.**
    - Default assigns each deformable body its own `solverGroup` (recommended for heterogeneous cloth + soft bodies or independent garment layers like skirt + cape). Share a `solverGroup` only for identical-material tightly coupled layers.
 10. **Monitor health with `world.readDiagnostics()` and `world.on(...)`.**
-   - Subscribe to `world.on('nanDetected', ...)` and `world.on('contactOverflow', ...)`. Inspect `nanDetected`, `vtOverflow`, `eeOverflow`, `colliderCullOverflow` (fast-path cap = 126 overlapping colliders/body), `invertedTetCount`, `maxSpeed`, and `groupLogScale`.
+   - Subscribe to `world.on('nanDetected', ...)` and `world.on('contactOverflow', ...)`. Inspect `nanDetected`, `vtOverflow`, `eeOverflow`, `evaluatedContactVtPairs` / `evaluatedDatVtPairs` (16-bucket distance pruning telemetry), `colliderCullOverflow` (fast-path cap = 126 overlapping colliders/body), `invertedTetCount`, `maxSpeed`, and `groupLogScale`.
 
 ## Golden Pattern — Animated Character Cloth (Three.js WebGPU, 1 Submit/Frame)
 

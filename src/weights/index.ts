@@ -1,14 +1,27 @@
 import { parseNedoWeights, type ParsedNedoWeights } from '../core/weights.ts';
 
-export const DEFAULT_WEIGHTS_FP32_URL = new URL(
+export const WEIGHTS_2026_12_08_FP32_URL = new URL(
+  '../../assets/weights/nedo-2026-12-08.fp32.nedw',
+  import.meta.url,
+);
+
+export const WEIGHTS_2026_12_08_FP16_URL = new URL(
+  '../../assets/weights/nedo-2026-12-08.fp16.nedw',
+  import.meta.url,
+);
+
+export const WEIGHTS_2026_12_05_FP32_URL = new URL(
   '../../assets/weights/nedo-2026-12-05.fp32.nedw',
   import.meta.url,
 );
 
-export const DEFAULT_WEIGHTS_FP16_URL = new URL(
+export const WEIGHTS_2026_12_05_FP16_URL = new URL(
   '../../assets/weights/nedo-2026-12-05.fp16.nedw',
   import.meta.url,
 );
+
+export const DEFAULT_WEIGHTS_FP32_URL = WEIGHTS_2026_12_05_FP32_URL;
+export const DEFAULT_WEIGHTS_FP16_URL = WEIGHTS_2026_12_05_FP16_URL;
 
 export const RIGID_WEIGHTS_FP32_URL = new URL(
   '../../assets/weights/nedo-rigid-pr8.fp32.nedw',
@@ -30,8 +43,10 @@ export const LOCAL_DEFORMABLE_WEIGHTS_FP16_URL = new URL(
   import.meta.url,
 );
 
-let _cachedFp32: Promise<ParsedNedoWeights> | null = null;
-let _cachedFp16: Promise<ParsedNedoWeights> | null = null;
+let _cached08Fp32: Promise<ParsedNedoWeights> | null = null;
+let _cached08Fp16: Promise<ParsedNedoWeights> | null = null;
+let _cached05Fp32: Promise<ParsedNedoWeights> | null = null;
+let _cached05Fp16: Promise<ParsedNedoWeights> | null = null;
 let _cachedRigidFp32: Promise<ParsedNedoWeights> | null = null;
 let _cachedRigidFp16: Promise<ParsedNedoWeights> | null = null;
 let _cachedLocalDefFp32: Promise<ParsedNedoWeights> | null = null;
@@ -55,20 +70,45 @@ async function fetchOrReadUrl(url: URL): Promise<ArrayBuffer> {
 }
 
 /**
- * Load and validate the bundled pretrained NeDO deformable checkpoint (`2026-12-05`, Apache-2.0).
+ * Load and validate the bundled `2026-12-08` pretrained NeDO deformable checkpoint (Apache-2.0).
+ * Benchmarks 1.5–3.5× lower gradient RMS than `2026-12-05` across cloth, soft bodies, and
+ * animated deformable bodies at identical compute cost.
+ */
+export function loadWeights20261208(dtype: 'fp32' | 'fp16' = 'fp32'): Promise<ParsedNedoWeights> {
+  if (dtype === 'fp16') {
+    if (!_cached08Fp16) {
+      _cached08Fp16 = fetchOrReadUrl(WEIGHTS_2026_12_08_FP16_URL).then((buf) => parseNedoWeights(buf));
+    }
+    return _cached08Fp16;
+  }
+  if (!_cached08Fp32) {
+    _cached08Fp32 = fetchOrReadUrl(WEIGHTS_2026_12_08_FP32_URL).then((buf) => parseNedoWeights(buf));
+  }
+  return _cached08Fp32;
+}
+
+/**
+ * Load and validate the legacy `2026-12-05` pretrained NeDO deformable checkpoint (Apache-2.0).
+ */
+export function loadWeights20261205(dtype: 'fp32' | 'fp16' = 'fp32'): Promise<ParsedNedoWeights> {
+  if (dtype === 'fp16') {
+    if (!_cached05Fp16) {
+      _cached05Fp16 = fetchOrReadUrl(WEIGHTS_2026_12_05_FP16_URL).then((buf) => parseNedoWeights(buf));
+    }
+    return _cached05Fp16;
+  }
+  if (!_cached05Fp32) {
+    _cached05Fp32 = fetchOrReadUrl(WEIGHTS_2026_12_05_FP32_URL).then((buf) => parseNedoWeights(buf));
+  }
+  return _cached05Fp32;
+}
+
+/**
+ * Load and validate the default bundled pretrained NeDO deformable checkpoint (`2026-12-05`, Apache-2.0).
  * Cached after first load. Works in browsers (Vite/Rollup/Webpack/ESM) and Node.js.
  */
 export function loadDefaultWeights(dtype: 'fp32' | 'fp16' = 'fp32'): Promise<ParsedNedoWeights> {
-  if (dtype === 'fp16') {
-    if (!_cachedFp16) {
-      _cachedFp16 = fetchOrReadUrl(DEFAULT_WEIGHTS_FP16_URL).then((buf) => parseNedoWeights(buf));
-    }
-    return _cachedFp16;
-  }
-  if (!_cachedFp32) {
-    _cachedFp32 = fetchOrReadUrl(DEFAULT_WEIGHTS_FP32_URL).then((buf) => parseNedoWeights(buf));
-  }
-  return _cachedFp32;
+  return loadWeights20261205(dtype);
 }
 
 /**

@@ -83,6 +83,7 @@
       .mecanique { --accent: #cba55c; --art: url('/assets/mecanique.jpg'); }
       .cascade { --accent: #d98245; --num: rgba(34, 36, 40, 0.72); --art: url('/assets/cascade.jpg'); }
       .dancer { --accent: #d9c29c; --art: url('/assets/dancer.jpg'); }
+      .contour { --accent: #e08d72; --art: url('/assets/contour.jpg'); }
 
       footer { margin-top: 72px; color: var(--faint); font-size: 12px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 
@@ -99,14 +100,14 @@
         <div class="eyebrow">nedo-web-sim · WebGPU deformable &amp; rigid physics</div>
         <h1>Cloth, gel and mechanism,<br /><em>solved on the GPU.</em></h1>
         <p>
-          Five interactive studies built on the pretrained Neural Deformable Optimizer (NeDO): handwritten WGSL
-          compute, penetration-safe contact, kinematic character cloth, multi-instance pooled soft bodies, rigid
-          articulations coupled two-way to cloth and soft bodies, and rendering through Three.js
-          <code>WebGPURenderer</code>. Requires a WebGPU-capable browser.
+          Six interactive studies built on the pretrained Neural Deformable Optimizer (NeDO): handwritten WGSL
+          compute, penetration-safe contact, deformable animated character bodies, kinematic character cloth,
+          multi-instance pooled soft bodies, rigid articulations coupled two-way to cloth and soft bodies, and
+          rendering through Three.js <code>WebGPURenderer</code>. Requires a WebGPU-capable browser.
         </p>
       </header>
 
-      <h2>Showcases <span>05</span></h2>
+      <h2>Showcases <span>06</span></h2>
       <section class="features">
         <a class="feature atelier" href="/examples/atelier/index.html">
           <div class="art"><div class="num">01</div></div>
@@ -155,6 +156,16 @@
             <h3>Dancer</h3>
             <p>A full-length silk satin slit evening gown and semi-sheer chiffon cape sweep seamlessly around a 46-collider dancing mannequin across three looping choreographies.</p>
             <div class="tags"><span>swept DAT</span><span>kinematicInterpolation</span><span>46 colliders</span><span>analyticSurfaceContact</span><span>ThreeSyncGroup</span></div>
+            <span class="launch">Launch <i>→</i></span>
+          </div>
+        </a>
+        <a class="feature contour" href="/examples/contour/index.html">
+          <div class="art"><div class="num">06</div></div>
+          <div class="body">
+            <div class="kicker">Character · Soft Tissue</div>
+            <h3>Contour</h3>
+            <p>A pre-cinched burgundy obi-corset and trailing hip sash genuinely indent a yielding animated dancer torso in return. Toggle deformable vs rigid skin or inspect live millimetre indentation.</p>
+            <div class="tags"><span>addAnimatedBody</span><span>addSurfaceAttachment</span><span>dynamic rest-shape</span><span>TSL indent map</span><span>A/B rigid toggle</span></div>
             <span class="launch">Launch <i>→</i></span>
           </div>
         </a>

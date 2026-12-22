@@ -309,4 +309,167 @@ describe('World CPU-ref NeDORigid + Articulations + Two-Way Coupling', () => {
     expect(diag.rigidReadbackStepCount).toBe(11);
     world.dispose();
   });
+
+  it('enforces prismatic mimic joints with mass-weighted projection and symmetric gripper motion', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, 0, 0],
+      fixedDt: 1 / 120,
+      rigid: { iterations: 10 },
+    });
+    try {
+      // 1. Two unequal-mass sliders coupled with multiplier=1, offset=0 (Newton test_mimic_sliders pattern)
+      const sLeader = world.addRigidBody({
+        position: [0, 0, 0],
+        mass: 1.0,
+        inertia: [1, 1, 1],
+        linearVelocity: [1.0, 0, 0],
+      });
+      const sFollower = world.addRigidBody({
+        position: [0, 0.2, 0],
+        mass: 4.0,
+        inertia: [1, 1, 1],
+      });
+      const jLeader = world.addJoint({
+        type: 'prismatic',
+        parent: null,
+        child: sLeader,
+        axis: [1, 0, 0],
+        parentAnchor: [0, 0, 0],
+      });
+      world.addJoint({
+        type: 'prismatic',
+        parent: null,
+        child: sFollower,
+        axis: [1, 0, 0],
+        parentAnchor: [0, 0.2, 0],
+        mimic: { joint: jLeader, multiplier: 1.0, offset: 0.0 },
+      });
+
+      // 2. Parallel gripper jaws (multiplier = -1, offset = 0) driven on left jaw only
+      const jawL = world.addRigidBody({ position: [-0.08, 1.0, 0], mass: 0.5, inertia: [0.01, 0.01, 0.01] });
+      const jawR = world.addRigidBody({ position: [0.08, 1.0, 0], mass: 0.5, inertia: [0.01, 0.01, 0.01] });
+      const jLeft = world.addJoint({
+        type: 'prismatic',
+        parent: null,
+        child: jawL,
+        axis: [1, 0, 0],
+        parentAnchor: [-0.08, 1.0, 0],
+        driveStiffness: 2000,
+        driveDamping: 20,
+        targetPosition: 0.04,
+      });
+      world.addJoint({
+        type: 'prismatic',
+        parent: null,
+        child: jawR,
+        axis: [1, 0, 0],
+        parentAnchor: [0.08, 1.0, 0],
+        mimic: { joint: jLeft, multiplier: -1.0, offset: 0.0 },
+      });
+
+      world.step(1);
+      const xL1 = sLeader.getPosition()[0];
+      const xF1 = sFollower.getPosition()[0];
+      expect(Math.abs(xL1 - xF1)).toBeLessThan(1e-6);
+      // Both sliders moved forward together under mass-weighted projection (0 < x < 1/120)
+      expect(xL1).toBeGreaterThan(0);
+      expect(xL1).toBeLessThan(1 / 120);
+
+      world.step(29);
+      const xL = sLeader.getPosition()[0];
+      const xF = sFollower.getPosition()[0];
+      expect(Math.abs(xL - xF)).toBeLessThan(1e-5);
+      // Coupled sliders coast steadily forward at common velocity after step 1
+      expect(xL).toBeGreaterThan(xL1 * 20);
+      expect(xL).toBeLessThan(0.08);
+
+      const qLeft = jawL.getPosition()[0] - -0.08;
+      const qRight = jawR.getPosition()[0] - 0.08;
+      expect(qLeft).toBeGreaterThan(0.02);
+      expect(Math.abs(qRight + qLeft)).toBeLessThan(1e-4);
+    } finally {
+      world.dispose();
+    }
+  });
+
+  it('enforces revolute mimic joints with non-unit multiplier and offset and validates bad mimic descriptors', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, 0, 0],
+      fixedDt: 1 / 240,
+      rigid: { iterations: 10 },
+    });
+    try {
+      const b1 = world.addRigidBody({
+        position: [0, 0, 0],
+        mass: 1.0,
+        inertia: [0.02, 0.02, 0.02],
+      });
+      const b2 = world.addRigidBody({
+        position: [0.5, 0, 0],
+        mass: 1.0,
+        inertia: [0.02, 0.02, 0.02],
+      });
+      const jLead = world.addJoint({
+        type: 'revolute',
+        parent: null,
+        child: b1,
+        axis: [0, 0, 1],
+        parentAnchor: [0, 0, 0],
+        driveStiffness: 500,
+        driveDamping: 8,
+        targetPosition: 0.6,
+      });
+      const jFollow = world.addJoint({
+        type: 'revolute',
+        parent: null,
+        child: b2,
+        axis: [0, 0, 1],
+        parentAnchor: [0.5, 0, 0],
+        mimic: { joint: jLead, multiplier: -1.5, offset: 0.1 },
+      });
+
+      // Validation errors
+      const b3 = world.addRigidBody({ position: [1.0, 0, 0] });
+      expect(() =>
+        world.addJoint({
+          type: 'prismatic',
+          parent: null,
+          child: b3,
+          mimic: { joint: jLead },
+        }),
+      ).toThrow(ConfigValidationError);
+      expect(() =>
+        world.addJoint({
+          type: 'ball',
+          parent: null,
+          child: b3,
+          mimic: { joint: jLead },
+        }),
+      ).toThrow(ConfigValidationError);
+      expect(() =>
+        world.addJoint({
+          type: 'revolute',
+          parent: null,
+          child: b3,
+          mimic: { joint: jLead, multiplier: Number.NaN },
+        }),
+      ).toThrow(ConfigValidationError);
+
+      world.step(80);
+      const qLead = 2 * Math.atan2(b1.getRotation()[2], b1.getRotation()[3]);
+      const qFollow = 2 * Math.atan2(b2.getRotation()[2], b2.getRotation()[3]);
+      expect(qLead).toBeGreaterThan(0.35);
+      expect(Math.abs(qFollow - (-1.5 * qLead + 0.1))).toBeLessThan(5e-3);
+
+      // Disposing leader cleanly removes mimic link without crashing subsequent steps
+      jLead.dispose();
+      expect(jFollow.isDisposed).toBe(false);
+      world.step(5);
+      expect(Number.isFinite(b2.getPosition()[0])).toBe(true);
+    } finally {
+      world.dispose();
+    }
+  });
 });

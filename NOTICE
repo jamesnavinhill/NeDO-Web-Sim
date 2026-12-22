@@ -5,8 +5,13 @@ This product includes software algorithms and pretrained weights derived from:
 
 1. Neural Deformable Optimizer (NeDO)
    Authors: Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, Anka He Chen
-   Source: https://github.com/zhojyu/nedo (commit df8f8945dabcc45cb35e5b664cddb71f00b40c61)
-   Checkpoint: checkpoints/2026-12-05.pt (SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f)
+   Source: https://github.com/zhojyu/nedo
+     - Base deformable optimizer & DAT: commit df8f8945dabcc45cb35e5b664cddb71f00b40c61
+     - Deformable animated character bodies & distance-bucketed contact culling:
+       commits 14a766475742df020e00b6a6bc626a9781d5d96f, 7fdfb8c074c44d8257089f992e37cb431ed58933
+   Checkpoints:
+     - checkpoints/2026-12-05.pt (SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f)
+     - checkpoints/2026-12-08.pt (SHA-256: 5df65e05d5b5f9247aa3b35abc78bd22505d395375afcaa14f8263476f85762a)
    License: Apache License, Version 2.0
 
 2. Newton Physics Engine (Divide and Truncate / DAT, separating-plane collision utilities,
@@ -17,7 +22,11 @@ This product includes software algorithms and pretrained weights derived from:
 
 3. Newton Neural — SolverNeDO & NeDORigid / NeDODeformable Pretrained Weights
    Copyright (c) 2026 The Newton Developers
-   Source: https://github.com/newton-physics/newton-neural/pull/8 (commit 64911417bcb9b3fcd5105087c52ba47da4ac3733)
+   Source: https://github.com/newton-physics/newton-neural/pull/8
+     - Base NeDORigid & contacts: commit 64911417bcb9b3fcd5105087c52ba47da4ac3733
+     - Selective rigid solver improvements (exact SO(3) rotational inertia, mimic joints,
+       non-finite scale checks, post-projection history commit):
+       commits 75fe894c5c, 0cbdd5d6952dec8c0f7e967678264ffc4ad3641e, c810b382e1151e0834ed2abfe5d3de81e566df05
    Checkpoints:
      - nedo_rigid.pt (SHA-256: 1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be)
      - nedo_deformable.pt (SHA-256: 11fa281bfa2ab8ab1f95cc37f8f547c54a741297f90e9ccb58b104c077806005)

@@ -10,6 +10,7 @@ const specs = [
   'tests/browser/webgpu-parity.spec.ts',
   'tests/browser/webgpu-rigid.spec.ts',
   'tests/browser/webgpu-physics.spec.ts',
+  'tests/browser/webgpu-animated-body.spec.ts',
   'tests/browser/webgpu-contracts.spec.ts',
   'tests/browser/webgpu-scaling.spec.ts',
   'tests/browser/webgpu-kinematic-stability.spec.ts',

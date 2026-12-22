@@ -21,52 +21,79 @@ struct DatCommitParams {
 @group(0) @binding(7) var<storage, read_write> histUpd: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read_write> refreshFlag: array<atomic<u32>>;
 
+var<workgroup> smDriftSq: array<f32, 64>;
+
 @compute @workgroup_size(64)
-fn dat_apply_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn dat_apply_commit(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
   let i = gid.x;
-  if (i >= params.numVerts) { return; }
+  let lane = lid.x;
+  var driftSq = 0.0;
 
-  let cur = candPin[i];
-  let flags = bitcast<u32>(cur.w);
-  if ((flags & 0x8000u) != 0u) { return; }
-  let isPinned = (flags & 1u) != 0u;
-  let point = cur.xyz;
-  // Pinned vertices are kinematic Dirichlet boundary conditions: never let cloth/rigid DAT
-  // truncation detach a pinned collar/cuff/anchor from its pinTarget.
-  let frac = select(bitcast<f32>(fractionsU32[i]), 1.0, isPinned);
-  let direction = dispBuf[i].xyz * frac;
+  if (i < params.numVerts) {
+    let cur = candPin[i];
+    let flags = bitcast<u32>(cur.w);
+    if ((flags & 0x8000u) == 0u) {
+      let isPinned = (flags & 1u) != 0u;
+      let point = cur.xyz;
+      // Pinned vertices are kinematic Dirichlet boundary conditions: never let cloth/rigid DAT
+      // truncation detach a pinned collar/cuff/anchor from its pinTarget.
+      let frac = select(bitcast<f32>(fractionsU32[i]), 1.0, isPinned);
+      let direction = dispBuf[i].xyz * frac;
 
-  let refP = refPos[i].xyz;
-  let offset = point - refP;
-  let hashActive = atomicLoad(&refreshFlag[1]) != 0u;
-  let radius = select(0.0, params.budgetRadius, hashActive);
-  let clampPinBudget = (params.writeHistory == 2u);
-  let effRadius = select(radius, radius * 0.75, isPinned);
-  let a = dot(direction, direction);
-  let b = 2.0 * dot(offset, direction);
-  let c = dot(offset, offset) - effRadius * effRadius;
+      let refP = refPos[i].xyz;
+      let offset = point - refP;
+      let hashActive = atomicLoad(&refreshFlag[1]) != 0u;
+      let radius = select(0.0, params.budgetRadius, hashActive);
+      let clampPinBudget = (params.writeHistory == 2u);
+      let effRadius = select(radius, radius * 0.75, isPinned);
+      let a = dot(direction, direction);
+      let b = 2.0 * dot(offset, direction);
+      let c = dot(offset, offset) - effRadius * effRadius;
 
-  var budget = 1.0;
-  if ((!isPinned || clampPinBudget) && effRadius > 0.0 && length(offset + direction) > effRadius && a > 0.0) {
-    let disc = sqrt(max(b * b - 4.0 * a * c, 0.0));
-    var root = 0.0;
-    if (b >= 0.0) {
-      root = (-2.0 * c) / max(b + disc, 1e-30);
-    } else {
-      root = (-b + disc) / max(2.0 * a, 1e-30);
+      var budget = 1.0;
+      if ((!isPinned || clampPinBudget) && effRadius > 0.0 && length(offset + direction) > effRadius && a > 0.0) {
+        let disc = sqrt(max(b * b - 4.0 * a * c, 0.0));
+        var root = 0.0;
+        if (b >= 0.0) {
+          root = (-2.0 * c) / max(b + disc, 1e-30);
+        } else {
+          root = (-b + disc) / max(2.0 * a, 1e-30);
+        }
+        budget = clamp(root, 0.0, 1.0);
+      }
+
+      let nextPos = point + direction * budget;
+      candPin[i] = vec4<f32>(nextPos, cur.w);
+
+      if (params.writeHistory == 1u) {
+        histGrad[i] = vec4<f32>(rawGrad[i].xyz, 0.0);
+        histUpd[i] = vec4<f32>(nextPos - point, 0.0);
+      }
+
+      let dRef = nextPos - refP;
+      let dRefSq = dot(dRef, dRef);
+      if ((flags & 0x80000000u) != 0u && (flags & 0x20000000u) == 0u) {
+        driftSq = select(1e20, dRefSq, (dRefSq == dRefSq) && (abs(dRefSq) < 1e30));
+      }
+
+      if (radius > 0.0 && (budget < 1.0 || sqrt(max(dRefSq, 0.0)) >= params.refreshRadius)) {
+        atomicMax(&refreshFlag[0], 1u);
+      }
     }
-    budget = clamp(root, 0.0, 1.0);
   }
 
-  let nextPos = point + direction * budget;
-  candPin[i] = vec4<f32>(nextPos, cur.w);
-
-  if (params.writeHistory == 1u) {
-    histGrad[i] = vec4<f32>(rawGrad[i].xyz, 0.0);
-    histUpd[i] = vec4<f32>(nextPos - point, 0.0);
+  smDriftSq[lane] = driftSq;
+  workgroupBarrier();
+  for (var s = 32u; s > 0u; s = s >> 1u) {
+    if (lane < s) {
+      smDriftSq[lane] = max(smDriftSq[lane], smDriftSq[lane + s]);
+    }
+    workgroupBarrier();
   }
-
-  if (radius > 0.0 && (budget < 1.0 || length(nextPos - refP) >= params.refreshRadius)) {
-    atomicMax(&refreshFlag[0], 1u);
+  if (lane == 0u && smDriftSq[0] > 0.0) {
+    atomicMax(&refreshFlag[3u], bitcast<u32>(smDriftSq[0]));
   }
 }

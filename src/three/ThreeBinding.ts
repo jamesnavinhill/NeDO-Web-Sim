@@ -9,10 +9,8 @@
 
 import { BufferAttribute, BufferGeometry, Sphere, type InterleavedBufferAttribute, type Mesh, type Object3D } from 'three';
 import type {
-  ClothBody,
   DeformableBody,
   RigidBody,
-  SoftBody,
   World,
 } from '../core/types.ts';
 import { assertIntegerSubstepCount } from '../core/stepCount.ts';
@@ -38,8 +36,8 @@ export interface ThreeBindingOptions {
   renderer: ThreeRendererLike;
   /** NeDO simulation World. */
   world: World;
-  /** ClothBody or SoftBody to bind. */
-  body: ClothBody | SoftBody;
+  /** ClothBody, SoftBody, or AnimatedBody to bind. */
+  body: DeformableBody;
   /**
    * Target Three.js Mesh whose BufferGeometry will be updated in place.
    * Interleaved position and synced normal attributes are replaced by packed float32 attributes.

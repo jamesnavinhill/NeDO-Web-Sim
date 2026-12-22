@@ -409,7 +409,7 @@ fn analytic_surface_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let c0 = candPin[t0];
   let flags0 = bitcast<u32>(c0.w);
-  if ((flags0 & 0x20008000u) != 0u) { return; }
+  if ((flags0 & 0x20008000u) != 0u || posMass[t0].w < 0.0) { return; }
 
   var isOverflow = false;
   var bFilter = 0xffffffffu;

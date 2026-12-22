@@ -18,36 +18,45 @@ import {
   loadDefaultWeights,
   loadLocalDeformableWeights,
   loadRigidWeights,
+  loadWeights20261205,
+  loadWeights20261208,
 } from '../../src/weights/index.ts';
 import { WeightsFormatError } from '../../src/core/types.ts';
 
-const manifestPath = resolve('assets/weights/nedo-2026-12-05.manifest.json');
-const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+const manifest08 = JSON.parse(readFileSync(resolve('assets/weights/nedo-2026-12-08.manifest.json'), 'utf8'));
+const manifest05 = JSON.parse(readFileSync(resolve('assets/weights/nedo-2026-12-05.manifest.json'), 'utf8'));
 const rigidManifest = JSON.parse(readFileSync(resolve('assets/weights/nedo-rigid-pr8.manifest.json'), 'utf8'));
 const localDefManifest = JSON.parse(
   readFileSync(resolve('assets/weights/nedo-deformable-local-pr8.manifest.json'), 'utf8'),
 );
 
 describe('NEDW weights format and bundled checkpoint', () => {
-  it('loads and validates bundled fp32 weights with exact manifest CRC32 and params', async () => {
+  it('loads and validates default (2026-12-05) and opt-in (2026-12-08) fp32 weights with exact manifest CRC32', async () => {
     const w = await loadDefaultWeights('fp32');
+    const w05 = await loadWeights20261205('fp32');
+    expect(w).toBe(w05);
     expect(w.version).toBe(1);
     expect(w.dtype).toBe('fp32');
     expect(w.width).toBe(NEDO_WIDTH);
     expect(w.depth).toBe(1);
     expect(w.paramCount).toBe(NEDO_PARAM_COUNT);
     expect(w.initialScale).toBeCloseTo(1e-4, 9);
-    expect(w.payloadCrc32).toBe(manifest.artifacts.fp32.payloadCrc32);
+    expect(w.payloadCrc32).toBe(manifest05.artifacts.fp32.payloadCrc32);
     expect(w.fp32.length).toBe(NEDO_PARAM_COUNT);
-    // Spot check scale2B initialized near log(3) ~ 1.0986
+    // Spot check 2026-12-05 scale2B initialized near log(3) ~ 1.0986
     expect(w.fp32[WEIGHT_OFFSETS.scale2B]).toBeCloseTo(1.09679, 4);
+
+    const w08 = await loadWeights20261208('fp32');
+    expect(w08.version).toBe(1);
+    expect(w08.paramCount).toBe(NEDO_PARAM_COUNT);
+    expect(w08.payloadCrc32).toBe(manifest08.artifacts.fp32.payloadCrc32);
   });
 
   it('loads and validates bundled fp16 weights closely matching fp32', async () => {
     const w32 = await loadDefaultWeights('fp32');
     const w16 = await loadDefaultWeights('fp16');
     expect(w16.dtype).toBe('fp16');
-    expect(w16.payloadCrc32).toBe(manifest.artifacts.fp16.payloadCrc32);
+    expect(w16.payloadCrc32).toBe(manifest05.artifacts.fp16.payloadCrc32);
     expect(w16.fp16Bits?.length).toBe(NEDO_PARAM_COUNT);
 
     let maxErr = 0;
@@ -56,6 +65,16 @@ describe('NEDW weights format and bundled checkpoint', () => {
       if (err > maxErr) maxErr = err;
     }
     expect(maxErr).toBeLessThan(2e-3);
+
+    const w08_32 = await loadWeights20261208('fp32');
+    const w08_16 = await loadWeights20261208('fp16');
+    expect(w08_16.payloadCrc32).toBe(manifest08.artifacts.fp16.payloadCrc32);
+    let maxErr08 = 0;
+    for (let i = 0; i < NEDO_PARAM_COUNT; i++) {
+      const err = Math.abs(w08_32.fp32[i] - w08_16.fp32[i]);
+      if (err > maxErr08) maxErr08 = err;
+    }
+    expect(maxErr08).toBeLessThan(2e-3);
   });
 
   it('round-trips fp32 -> fp16 -> fp32 accurately', () => {

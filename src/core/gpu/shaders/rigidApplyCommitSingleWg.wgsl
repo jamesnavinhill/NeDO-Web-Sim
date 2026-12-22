@@ -85,7 +85,8 @@ fn rigid_apply_commit_single_wg(@builtin(local_invocation_id) lid: vec3<u32>) {
     rigidDirProp[dpBase + 10u] = dwW.y;
     rigidDirProp[dpBase + 11u] = dwW.z;
 
-    var allFinite = is_finite_f32(dxW.x) && is_finite_f32(dxW.y) && is_finite_f32(dxW.z) &&
+    var allFinite = is_finite_f32(gs1.x) && is_finite_f32(gs1.y) &&
+                    is_finite_f32(dxW.x) && is_finite_f32(dxW.y) && is_finite_f32(dxW.z) &&
                     is_finite_f32(dwW.x) && is_finite_f32(dwW.y) && is_finite_f32(dwW.z) &&
                     is_finite_f32(dirT.x) && is_finite_f32(dirT.y) && is_finite_f32(dirT.z) &&
                     is_finite_f32(dirR.x) && is_finite_f32(dirR.y) && is_finite_f32(dirR.z);

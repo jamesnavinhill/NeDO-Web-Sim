@@ -128,7 +128,7 @@ fn clip_vertex(vid: u32, pos: vec3<f32>, delta: vec3<f32>, n: vec3<f32>, plane: 
 
 @compute @workgroup_size(64)
 fn dat_ee_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let count = min(counters[1], params.eeCap);
+  let count = min(counters[73], params.eeCap);
   let pairIdx = gid.x;
   if (pairIdx >= count) { return; }
 

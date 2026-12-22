@@ -210,6 +210,13 @@ fn vertex_base_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
   let m = pm.w;
   let x = cVec.xyz;
   let inert = inertial[i].xyz;
+  if (m < 0.0) {
+    // Deformable animated character body: minimal target spring gradient g = k_target * (x - target)
+    // (no gravity, no inertia, no analytic collider penalty; interacts via joint VT/EE contact + DAT).
+    let kTarget = -m;
+    gradBuf[i] = vec4<f32>(kTarget * (x - inert) - extForce[i].xyz, 0.0);
+    return;
+  }
   let gVec = vec3<f32>(vParams.gravityX, vParams.gravityY, vParams.gravityZ);
 
   var total = (m * vParams.invDt2) * (x - inert) - m * gVec - extForce[i].xyz;

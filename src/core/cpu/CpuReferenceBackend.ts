@@ -115,9 +115,28 @@ export interface CpuSceneState {
     k: number;
     maxForce: number;
     damping: number;
+    enabled?: boolean;
+  }>;
+  surfaceAttachments?: Array<{
+    v0: number;
+    v1: number;
+    v2: number;
+    springSlot: number;
+    w0: number;
+    w1: number;
+    w2: number;
+    offX: number;
+    offY: number;
+    offZ: number;
+    enabled: boolean;
   }>;
   stitches: Array<{ i: number; j: number; k: number; r: number; stiffness: number }>;
   colliders: CpuAnalyticCollider[];
+  // Optional deformable animated character body state (vertices with masses[i] < 0)
+  animPrevTarget?: Float32Array; // [N * 3]
+  animNextTarget?: Float32Array; // [N * 3]
+  faceBodyIdx?: Uint32Array;     // [numClothFaces]
+  bodyParams?: Float32Array;     // [numBodies * 4] (x=strainDamp, y=isAnim, z=kMem, w=regMode)
   history: OptimizerHistory;
 }
 
@@ -140,6 +159,7 @@ export interface CpuStepConfig {
   clothContactRadius?: number;
   clothContactStiffness?: number;
   edgeEps?: number;
+  animInterpAlpha?: number;
 }
 
 function quatConj(q: readonly [number, number, number, number]): [number, number, number, number] {
@@ -1555,6 +1575,9 @@ export function stepCpuReference(
   const inertial = new Float32Array(N * 3);
   const inactive = state.inactive;
   const disabled = state.disabled;
+  const animPrev = state.animPrevTarget;
+  const animNext = state.animNextTarget;
+  const animAlpha = cfg.animInterpAlpha ?? 1.0;
 
   for (let i = 0; i < N; i++) {
     const o = i * 3;
@@ -1565,6 +1588,22 @@ export function stepCpuReference(
       target[o] = state.positions[o];
       target[o + 1] = state.positions[o + 1];
       target[o + 2] = state.positions[o + 2];
+      continue;
+    }
+    if (state.masses[i] < 0 && animPrev && animNext) {
+      const ptx = animPrev[o], pty = animPrev[o + 1], ptz = animPrev[o + 2];
+      const tSubX = ptx + animAlpha * (animNext[o] - ptx);
+      const tSubY = pty + animAlpha * (animNext[o + 1] - pty);
+      const tSubZ = ptz + animAlpha * (animNext[o + 2] - ptz);
+      inertial[o] = tSubX;
+      inertial[o + 1] = tSubY;
+      inertial[o + 2] = tSubZ;
+      animPrev[o] = tSubX;
+      animPrev[o + 1] = tSubY;
+      animPrev[o + 2] = tSubZ;
+      target[o] = state.positions[o] + (tSubX - ptx);
+      target[o + 1] = state.positions[o + 1] + (tSubY - pty);
+      target[o + 2] = state.positions[o + 2] + (tSubZ - ptz);
       continue;
     }
     if (state.pinned[i]) {
@@ -1604,6 +1643,54 @@ export function stepCpuReference(
       target[o] = ix + scale * gx * dt * dt;
       target[o + 1] = iy + scale * gy * dt * dt;
       target[o + 2] = iz + scale * gz * dt * dt;
+    }
+  }
+
+  // Dynamic rest-shape recomputation for deformable animated character bodies ('membrane' mode)
+  if (animPrev && state.faceBodyIdx && state.bodyParams) {
+    const nFaces = state.faces.length / 3;
+    const bp = state.bodyParams;
+    for (let f = 0; f < nFaces; f++) {
+      const bIdx = state.faceBodyIdx[f];
+      const bOff = bIdx * 4;
+      if (bp[bOff + 1] < 0.5) continue;
+      const kMem = bp[bOff + 2];
+      const regMode = bp[bOff + 3];
+      if (!(regMode > 0.5 && regMode < 1.5 && kMem > 0)) {
+        state.faceArea[f] = 0;
+        state.faceMu[f] = 0;
+        state.faceBulk[f] = 0;
+        state.faceSlope[f] = 0;
+        continue;
+      }
+      const i0 = state.faces[f * 3] * 3;
+      const i1 = state.faces[f * 3 + 1] * 3;
+      const i2 = state.faces[f * 3 + 2] * 3;
+      const e1x = inertial[i1] - inertial[i0], e1y = inertial[i1 + 1] - inertial[i0 + 1], e1z = inertial[i1 + 2] - inertial[i0 + 2];
+      const e2x = inertial[i2] - inertial[i0], e2y = inertial[i2 + 1] - inertial[i0 + 1], e2z = inertial[i2 + 2] - inertial[i0 + 2];
+      const l1 = Math.max(Math.hypot(e1x, e1y, e1z), 1e-8);
+      const u1x = e1x / l1, u1y = e1y / l1, u1z = e1z / l1;
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      const area2 = Math.max(Math.hypot(nx, ny, nz), 1e-12);
+      const nhx = nx / area2, nhy = ny / area2, nhz = nz / area2;
+      const u2x = nhy * u1z - nhz * u1y;
+      const u2y = nhz * u1x - nhx * u1z;
+      const u2z = nhx * u1y - nhy * u1x;
+      const x2 = e2x * u1x + e2y * u1y + e2z * u1z;
+      const y2 = Math.max(e2x * u2x + e2y * u2y + e2z * u2z, 1e-8);
+
+      state.dmInv[f * 4] = 1.0 / l1;
+      state.dmInv[f * 4 + 1] = -x2 / (l1 * y2);
+      state.dmInv[f * 4 + 2] = 0.0;
+      state.dmInv[f * 4 + 3] = 1.0 / y2;
+      const bulk = 3.0 * kMem;
+      const slope = (bulk * (1e-10 - 1.0) - kMem) / 2e-10;
+      state.faceArea[f] = 0.5 * area2;
+      state.faceMu[f] = kMem;
+      state.faceBulk[f] = bulk;
+      state.faceSlope[f] = slope;
     }
   }
 
@@ -1668,11 +1755,18 @@ export function stepCpuReference(
     if (runDef) {
       grad.fill(0);
 
-    // Vertex terms: inertia + gravity + external forces + analytic colliders
+    // Vertex terms: inertia + gravity + external forces + analytic colliders (or target spring for animated bodies)
     for (let i = 0; i < N; i++) {
       if (inactive && inactive[i] !== 0) continue;
       const o = i * 3;
       const m = state.masses[i];
+      if (m < 0) {
+        const kTarget = -m;
+        grad[o] = kTarget * (candidate[o] - inertial[o]) - state.externalForces[o];
+        grad[o + 1] = kTarget * (candidate[o + 1] - inertial[o + 1]) - state.externalForces[o + 1];
+        grad[o + 2] = kTarget * (candidate[o + 2] - inertial[o + 2]) - state.externalForces[o + 2];
+        continue;
+      }
       const mInvDt2 = m * invDt2;
       let totalX = mInvDt2 * (candidate[o] - inertial[o]) - m * gx - state.externalForces[o];
       let totalY = mInvDt2 * (candidate[o + 1] - inertial[o + 1]) - m * gy - state.externalForces[o + 1];
@@ -1716,6 +1810,7 @@ export function stepCpuReference(
       const k = cfg.bodyContactStiffness;
       for (let f = 0; f < numSurfFaces; f++) {
         const t0 = sf[f * 4], t1 = sf[f * 4 + 1], t2 = sf[f * 4 + 2];
+        if (state.masses[t0] < 0) continue;
         if ((inactive && inactive[t0] !== 0) || (disabled && disabled[t0] !== 0)) continue;
         const p0x = candidate[t0 * 3], p0y = candidate[t0 * 3 + 1], p0z = candidate[t0 * 3 + 2];
         const p1x = candidate[t1 * 3], p1y = candidate[t1 * 3 + 1], p1z = candidate[t1 * 3 + 2];
@@ -1934,10 +2029,62 @@ export function stepCpuReference(
       );
     }
 
+    // Animated body Laplacian regularization ('laplacian' mode)
+    if (animPrev && state.surfEdges && state.vertBodyIds && state.bodyParams) {
+      const lapEdges: Uint32Array = state.surfEdges;
+      const nEdges = lapEdges.length / 2;
+      const bp = state.bodyParams;
+      for (let e = 0; e < nEdges; e++) {
+        const u = lapEdges[e * 2];
+        const v = lapEdges[e * 2 + 1];
+        if (inactive && inactive[u] !== 0) continue;
+        const bIdx = state.vertBodyIds[u];
+        const bOff = bIdx * 4;
+        if (bp[bOff + 1] < 0.5 || bp[bOff + 3] < 1.5 || bp[bOff + 2] <= 0) continue;
+        const kLap = bp[bOff + 2];
+        const u3 = u * 3, v3 = v * 3;
+        const dx = kLap * ((candidate[u3] - inertial[u3]) - (candidate[v3] - inertial[v3]));
+        const dy = kLap * ((candidate[u3 + 1] - inertial[u3 + 1]) - (candidate[v3 + 1] - inertial[v3 + 1]));
+        const dz = kLap * ((candidate[u3 + 2] - inertial[u3 + 2]) - (candidate[v3 + 2] - inertial[v3 + 2]));
+        grad[u3] += dx; grad[u3 + 1] += dy; grad[u3 + 2] += dz;
+        grad[v3] -= dx; grad[v3 + 1] -= dy; grad[v3 + 2] -= dz;
+      }
+    }
+
+    // Live surface-triangle attachments -> update backing spring targets
+    if (state.surfaceAttachments) {
+      for (let a = 0; a < state.surfaceAttachments.length; a++) {
+        const att = state.surfaceAttachments[a];
+        if (!att.enabled) continue;
+        const sp = state.springs[att.springSlot];
+        if (!sp) continue;
+        const i0 = att.v0 * 3, i1 = att.v1 * 3, i2 = att.v2 * 3;
+        const p0x = candidate[i0], p0y = candidate[i0 + 1], p0z = candidate[i0 + 2];
+        const p1x = candidate[i1], p1y = candidate[i1 + 1], p1z = candidate[i1 + 2];
+        const p2x = candidate[i2], p2y = candidate[i2 + 1], p2z = candidate[i2 + 2];
+        const e1x = p1x - p0x, e1y = p1y - p0y, e1z = p1z - p0z;
+        const l1 = Math.max(Math.hypot(e1x, e1y, e1z), 1e-12);
+        const f1x = e1x / l1, f1y = e1y / l1, f1z = e1z / l1;
+        const e2x = p2x - p0x, e2y = p2y - p0y, e2z = p2z - p0z;
+        const nrx = f1y * e2z - f1z * e2y;
+        const nry = f1z * e2x - f1x * e2z;
+        const nrz = f1x * e2y - f1y * e2x;
+        const nl = Math.max(Math.hypot(nrx, nry, nrz), 1e-12);
+        const nx = nrx / nl, ny = nry / nl, nz = nrz / nl;
+        const s2x = ny * f1z - nz * f1y;
+        const s2y = nz * f1x - nx * f1z;
+        const s2z = nx * f1y - ny * f1x;
+        sp.tx = att.w0 * p0x + att.w1 * p1x + att.w2 * p2x + att.offX * f1x + att.offY * s2x + att.offZ * nx;
+        sp.ty = att.w0 * p0y + att.w1 * p1y + att.w2 * p2y + att.offX * f1y + att.offY * s2y + att.offZ * ny;
+        sp.tz = att.w0 * p0z + att.w1 * p1z + att.w2 * p2z + att.offX * f1z + att.offY * s2z + att.offZ * nz;
+      }
+    }
+
     // Springs & stitches
     const invDtSpring = 1.0 / dt;
     for (let s = 0; s < state.springs.length; s++) {
       const sp = state.springs[s];
+      if (sp.enabled === false) continue;
       if (inactive && inactive[sp.verts[0]] !== 0) continue;
       evalWeightedSpring(
         candidate,
@@ -1962,7 +2109,7 @@ export function stepCpuReference(
     }
 
     // Dynamic VT & EE self/inter-body contact & friction
-    if (hasSurface && state.contactSnapshot && clothContactStiffness > 0) {
+    if (hasSurface && state.contactSnapshot && (clothContactStiffness > 0 || (animPrev && cfg.bodyContactStiffness > 0))) {
       evalSelfContactGradientsCpu(
         candidate,
         state.positions,
@@ -1975,6 +2122,10 @@ export function stepCpuReference(
         frictionSmooth,
         edgeEps,
         grad,
+        state.masses,
+        state.contactRadii,
+        cfg.bodyContactRadius,
+        cfg.bodyContactStiffness,
       );
     }
     } // end if (runDef) base forces

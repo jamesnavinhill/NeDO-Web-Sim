@@ -20,9 +20,21 @@ import zipfile
 import zlib
 from pathlib import Path
 
-EXPECTED_INPUT_SHA256 = "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f"
+KNOWN_CHECKPOINTS = {
+    "2026-12-05": {
+        "sha256": "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f",
+        "commit": "df8f8945dabcc45cb35e5b664cddb71f00b40c61",
+        "source_path": "checkpoints/2026-12-05.pt",
+    },
+    "2026-12-08": {
+        "sha256": "5df65e05d5b5f9247aa3b35abc78bd22505d395375afcaa14f8263476f85762a",
+        "commit": "7fdfb8c074c44d8257089f992e37cb431ed58933",
+        "source_path": "checkpoints/2026-12-08.pt",
+    },
+}
+EXPECTED_INPUT_SHA256 = KNOWN_CHECKPOINTS["2026-12-05"]["sha256"]
 UPSTREAM_REPO = "https://github.com/zhojyu/nedo"
-UPSTREAM_COMMIT = "df8f8945dabcc45cb35e5b664cddb71f00b40c61"
+UPSTREAM_COMMIT = KNOWN_CHECKPOINTS["2026-12-05"]["commit"]
 
 # Canonical tensor order and expected shapes for LearnedOptimizer(width=96, depth=1)
 CANONICAL_TENSORS: list[tuple[str, tuple[int, ...]]] = [
@@ -179,12 +191,19 @@ def pack_nedw(
     return header + payload
 
 
-def convert(input_path: Path, out_dir: Path, verify_sha256: bool = True) -> None:
+def convert(
+    input_path: Path,
+    out_dir: Path,
+    verify_sha256: bool = True,
+    checkpoint_name: str = "2026-12-05",
+) -> None:
+    meta = KNOWN_CHECKPOINTS.get(checkpoint_name)
     raw_pt = input_path.read_bytes()
     actual_sha256 = hashlib.sha256(raw_pt).hexdigest()
-    if verify_sha256 and actual_sha256 != EXPECTED_INPUT_SHA256:
+    expected_sha = meta["sha256"] if meta else EXPECTED_INPUT_SHA256
+    if verify_sha256 and actual_sha256 != expected_sha:
         raise ValueError(
-            f"Input SHA-256 mismatch!\n  got:      {actual_sha256}\n  expected: {EXPECTED_INPUT_SHA256}"
+            f"Input SHA-256 mismatch!\n  got:      {actual_sha256}\n  expected: {expected_sha}"
         )
 
     with zipfile.ZipFile(input_path, "r") as zf:
@@ -237,9 +256,9 @@ def convert(input_path: Path, out_dir: Path, verify_sha256: bool = True) -> None
     fp16_bin = pack_nedw(fp16_payload, DTYPE_FP16, width, depth, elem_offset, initial_scale)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    fp32_path = out_dir / "nedo-2026-12-05.fp32.nedw"
-    fp16_path = out_dir / "nedo-2026-12-05.fp16.nedw"
-    manifest_path = out_dir / "nedo-2026-12-05.manifest.json"
+    fp32_path = out_dir / f"nedo-{checkpoint_name}.fp32.nedw"
+    fp16_path = out_dir / f"nedo-{checkpoint_name}.fp16.nedw"
+    manifest_path = out_dir / f"nedo-{checkpoint_name}.manifest.json"
 
     fp32_path.write_bytes(fp32_bin)
     fp16_path.write_bytes(fp16_bin)
@@ -247,12 +266,12 @@ def convert(input_path: Path, out_dir: Path, verify_sha256: bool = True) -> None
     manifest = {
         "format": "NEDW",
         "version": FORMAT_VERSION,
-        "checkpoint": "2026-12-05",
+        "checkpoint": checkpoint_name,
         "license": "Apache-2.0",
         "upstream": {
             "repository": UPSTREAM_REPO,
-            "commit": UPSTREAM_COMMIT,
-            "sourcePath": "checkpoints/2026-12-05.pt",
+            "commit": meta["commit"] if meta else UPSTREAM_COMMIT,
+            "sourcePath": meta["source_path"] if meta else f"checkpoints/{checkpoint_name}.pt",
             "sourceSha256": actual_sha256,
         },
         "network": {
@@ -294,9 +313,19 @@ def main() -> None:
         default=Path("assets/weights"),
         help="Output directory for .nedw files and manifest",
     )
+    parser.add_argument(
+        "--checkpoint",
+        default="2026-12-05",
+        help="Checkpoint identifier (e.g. 2026-12-05 or 2026-12-08)",
+    )
     parser.add_argument("--no-verify-sha256", action="store_true")
     args = parser.parse_args()
-    convert(args.input, args.out_dir, verify_sha256=not args.no_verify_sha256)
+    convert(
+        args.input,
+        args.out_dir,
+        verify_sha256=not args.no_verify_sha256,
+        checkpoint_name=args.checkpoint,
+    )
 
 
 if __name__ == "__main__":

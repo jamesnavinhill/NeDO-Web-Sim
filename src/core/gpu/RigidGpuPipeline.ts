@@ -43,6 +43,7 @@ export interface PackedRigidWorldData {
   numObjects: number;
   numGroups: number;
   numJoints: number;
+  numMimics?: number;
   numShapes: number;
   numAttachments: number;
   bodyPose: Float32Array;       // [B * 8]  (pos.xyz,0, quat.xyzw)
@@ -56,6 +57,7 @@ export interface PackedRigidWorldData {
   excludedBodyEdges?: Uint32Array; // [E_ex * 2] undirected body pairs excluded from rigid-rigid contact
   jointMeta: Float32Array;      // [J * 32] (8 vec4s/joint)
   jointControl: Float32Array;   // [J * 4]  (targetQ, targetQd, anglePrev, 0)
+  mimics?: Float32Array;        // [M * 4]  (u32 fIdx, u32 lIdx, mult, off)
   rigidShapes: Float32Array;    // [S * 16] (4 vec4s/shape)
   attachments: Float32Array;    // [A * 8]  (2 vec4s/attachment)
   capturedAnchors?: readonly { index: number; localPoint: GPUBuffer }[];
@@ -92,6 +94,7 @@ interface RigidTopologyResources {
   numObjects: number;
   numGroups: number;
   numJoints: number;
+  numMimics: number;
   numShapes: number;
   numAttachments: number;
   historyAtStepStart: 'carry' | 'clear' | 'keep_scale' | 'reset_scale';
@@ -113,6 +116,9 @@ interface RigidTopologyResources {
   // Joints, shapes, attachments
   jointMeta: GPUBuffer;
   jointControl: GPUBuffer;
+  mimicMeta: GPUBuffer | null;
+  bodyPoseBefore: GPUBuffer | null;
+  bodyPoseProposed: GPUBuffer | null;
   rigidShapes: GPUBuffer;
   shapeWorld: GPUBuffer;
   attachments: GPUBuffer;
@@ -167,6 +173,8 @@ interface RigidTopologyResources {
   bgApplyCheck: GPUBindGroup;
   bgCommitHistory: GPUBindGroup;
   bgApplyCommitSingleWg: GPUBindGroup;
+  bgProjectMimics: GPUBindGroup | null;
+  bgMimicMeasure: GPUBindGroup | null;
   bgFinalize: GPUBindGroup;
   // Cached dynamic-partner bind groups
   bgPlaneContacts: GPUBindGroup | null;
@@ -217,6 +225,7 @@ export class RigidGpuPipeline {
   private readonly uPre: GPUBuffer;
   private readonly uNn: GPUBuffer;
   private readonly uApply: GPUBuffer;
+  private readonly uMimics: GPUBuffer;
   private readonly uFinalize: GPUBuffer;
   private readonly dummyColliderBuf: GPUBuffer;
   private readonly overflowStagingBuf: GPUBuffer;
@@ -284,6 +293,7 @@ export class RigidGpuPipeline {
     this.uPre = mkUniform(16, 'u-rigid-pre');
     this.uNn = mkUniform(16, 'u-rigid-nn');
     this.uApply = mkUniform(16, 'u-rigid-apply');
+    this.uMimics = mkUniform(16, 'u-rigid-mimics');
     this.uFinalize = mkUniform(32, 'u-rigid-finalize');
     this.dummyColliderBuf = createStorageBuffer(device, 'rigid-dummy-collider', 28 * 4);
     this.overflowStagingBuf = device.createBuffer({
@@ -425,6 +435,7 @@ export class RigidGpuPipeline {
     const O = Math.max(data.numObjects, 1);
     const G = Math.max(data.numGroups, 1);
     const J = data.numJoints;
+    const M = data.numMimics ?? 0;
     const S = data.numShapes;
     const A = data.numAttachments;
     const bodyPose = createStorageBufferWithData(dev, 'rigid-bodyPose', data.bodyPose);
@@ -463,6 +474,12 @@ export class RigidGpuPipeline {
       J > 0
         ? createStorageBufferWithData(dev, 'rigid-jointControl', data.jointControl)
         : createStorageBuffer(dev, 'rigid-jointControl-empty', 16);
+    const mimicMeta =
+      M > 0 && data.mimics && data.mimics.length >= M * 4
+        ? createStorageBufferWithData(dev, 'rigid-mimicMeta', data.mimics.subarray(0, M * 4))
+        : null;
+    const bodyPoseBefore = M > 0 ? createStorageBuffer(dev, 'rigid-bodyPoseBefore', B * 32) : null;
+    const bodyPoseProposed = M > 0 ? createStorageBuffer(dev, 'rigid-bodyPoseProposed', B * 32) : null;
     const rigidShapes =
       S > 0
         ? createStorageBufferWithData(dev, 'rigid-shapes', data.rigidShapes)
@@ -562,6 +579,12 @@ export class RigidGpuPipeline {
     this.u32Tmp4[3] = 0;
     dev.queue.writeBuffer(this.uApply, 0, this.u32Tmp4);
 
+    this.u32Tmp4[0] = M;
+    this.u32Tmp4[1] = 0;
+    this.u32Tmp4[2] = 0;
+    this.u32Tmp4[3] = 0;
+    dev.queue.writeBuffer(this.uMimics, 0, this.u32Tmp4);
+
     this.u32Tmp8[0] = B;
     this.u32Tmp8[1] = G;
     this.u32Tmp8[2] = data.historyAtStepStart === 'clear' || data.historyAtStepStart === 'keep_scale' ? 1 : 0;
@@ -596,6 +619,7 @@ export class RigidGpuPipeline {
       numObjects: O,
       numGroups: G,
       numJoints: J,
+      numMimics: M,
       numShapes: S,
       numAttachments: A,
       historyAtStepStart: data.historyAtStepStart,
@@ -615,6 +639,9 @@ export class RigidGpuPipeline {
       bodyReadback,
       jointMeta,
       jointControl,
+      mimicMeta,
+      bodyPoseBefore,
+      bodyPoseProposed,
       rigidShapes,
       shapeWorld,
       attachments,
@@ -762,6 +789,34 @@ export class RigidGpuPipeline {
         groupState,
         histData,
       ]),
+      bgProjectMimics:
+        M > 0 && mimicMeta
+          ? mkBg(p.pProjectMimics, [
+              this.uMimics,
+              mimicMeta,
+              jointMeta,
+              jointControl,
+              bodyPoseRest,
+              bodyMassProps,
+              bodyPose,
+            ])
+          : null,
+      bgMimicMeasure:
+        M > 0 && bodyPoseBefore && bodyPoseProposed
+          ? dev.createBindGroup({
+              layout: p.bglMimicMeasure,
+              entries: [
+                { binding: 0, resource: { buffer: this.uApply } },
+                { binding: 1, resource: { buffer: bodyPoseBefore } },
+                { binding: 2, resource: { buffer: bodyPoseProposed } },
+                { binding: 3, resource: { buffer: bodyPose } },
+                { binding: 4, resource: { buffer: bodyMassProps } },
+                { binding: 5, resource: { buffer: histRot } },
+                { binding: 6, resource: { buffer: groupState } },
+                { binding: 7, resource: { buffer: dirProp } },
+              ],
+            })
+          : null,
       bgFinalize: mkBg(p.pFinalize, [
         this.uFinalize,
         bodyPose,
@@ -1540,7 +1595,31 @@ export class RigidGpuPipeline {
     pass.setBindGroup(0, t.bgNnScale);
     pass.dispatchWorkgroups(t.numGroups);
 
-    if (singleWg) {
+    if (t.numMimics > 0 && t.bgProjectMimics && t.bgMimicMeasure) {
+      pass.setPipeline(this.pipes.pMimicSnapshotBefore);
+      pass.setBindGroup(0, t.bgMimicMeasure);
+      pass.dispatchWorkgroups(wgBodies);
+
+      pass.setPipeline(this.pipes.pApplyCheck);
+      pass.setBindGroup(0, t.bgApplyCheck);
+      pass.dispatchWorkgroups(wgBodies);
+
+      pass.setPipeline(this.pipes.pMimicSnapshotProposed);
+      pass.setBindGroup(0, t.bgMimicMeasure);
+      pass.dispatchWorkgroups(wgBodies);
+
+      pass.setPipeline(this.pipes.pProjectMimics);
+      pass.setBindGroup(0, t.bgProjectMimics);
+      pass.dispatchWorkgroups(1);
+
+      pass.setPipeline(this.pipes.pMimicMeasureApplied);
+      pass.setBindGroup(0, t.bgMimicMeasure);
+      pass.dispatchWorkgroups(wgBodies);
+
+      pass.setPipeline(this.pipes.pCommitHistory);
+      pass.setBindGroup(0, t.bgCommitHistory);
+      pass.dispatchWorkgroups(wgBodiesOrGroups);
+    } else if (singleWg) {
       pass.setPipeline(this.pipes.pApplyCommitSingleWg);
       pass.setBindGroup(0, t.bgApplyCommitSingleWg);
       pass.dispatchWorkgroups(1);
@@ -1887,6 +1966,9 @@ export class RigidGpuPipeline {
       t.bodyReadback,
       t.jointMeta,
       t.jointControl,
+      ...(t.mimicMeta ? [t.mimicMeta] : []),
+      ...(t.bodyPoseBefore ? [t.bodyPoseBefore] : []),
+      ...(t.bodyPoseProposed ? [t.bodyPoseProposed] : []),
       t.rigidShapes,
       t.shapeWorld,
       t.attachments,
@@ -1942,6 +2024,7 @@ export class RigidGpuPipeline {
       this.uPre,
       this.uNn,
       this.uApply,
+      this.uMimics,
       this.uFinalize,
       this.dummyColliderBuf,
       this.overflowStagingBuf,

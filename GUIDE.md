@@ -13,8 +13,9 @@ Start from the row that matches your scene — avoid mixing settings across rows
 | --- | :---: | :---: | --- | --- |
 | **Static cloth drape / curtains / flags** | `1 / 300` | `5` | `precision: 'auto'`, `contact: { refreshMode: 'dat-exact' }`, `weldSurfaceMesh()` + `renderToSim` | `createThreeBinding` |
 | **Animated character / avatar clothing** | `1 / 180` | `4–5` | `kinematicInterpolation: true`, `contact: { refreshMode: 'dat-exact', analyticSurfaceContact: true, bodyContactRadius: 0.008–0.01, queryRadius: 0.014, restExclusionRadius: 0.016 }`, `~2,000–2,500` sim verts, `preloadPipelines: ['cloth', 'selfContact', 'skinning', 'analyticSurface']` | `createThreeSyncGroup` (1 submit/frame) |
+| **Deformable animated character skin + tight garment** | `1 / 180` | `5` | `world.addAnimatedBody({ targetStiffness, targetStiffnessScale, regularization: 'membrane' })`, `animBody.setTargetPositions()` + `world.addSurfaceAttachment()`, `kinematicInterpolation: true`, `preloadPipelines: ['cloth', 'selfContact', 'animatedBody', 'skinning']` | `createThreeSyncGroup` (1 submit/frame) |
 | **Volumetric soft body + high-res visual mesh** | `1 / 300` | `5` | `contact: { refreshMode: 'substep', tetInversionGuard: true }`, `selfContact: false` on convex solids, `computeBarycentricEmbedding()` | `createThreeBinding({ embedding, normalMode: 'recompute' \| 'cofactor' })` |
-| **Articulated rigid bodies + two-way cloth/soft coupling** | `1 / 240` | `6` (`rigid.iterations: 10`) | `rigid: { iterations: 10, contactStiffness: 2e4 }`, `preloadPipelines: ['rigid', 'cloth', 'selfContact', 'skinning']` | `createThreeRigidBinding` + `createThreeBinding` |
+| **Articulated rigid bodies + mimic joints + two-way coupling** | `1 / 240` | `6` (`rigid.iterations: 10`) | `rigid: { iterations: 10, contactStiffness: 2e4 }`, optional `mimic: { joint, multiplier, offset }` on `revolute`/`prismatic`, `preloadPipelines: ['rigid', 'cloth', 'selfContact', 'skinning']` | `createThreeRigidBinding` + `createThreeBinding` |
 | **Many pooled bodies (10–40+)** | `1 / 240` | `5` | **One** shared `World`, pre-allocate with `enabled: false`, live `body.setEnabled(true)` + `body.reset()`, `sleeping: { enabled: true }` | `createThreeSyncGroup({ autoUpdateBounds: true })` |
 | **Three.js `WebGLRenderer`** | `1 / 300` | `5` | Omit `device` in `createWorld()` (creates internal headless WebGPU device); automatic `'webgl-async-ring'` mode (1-frame async latency) | `createThreeBinding` |
 
@@ -195,6 +196,16 @@ Three.js `WebGPURenderer` allocates vertex `GPUBuffer`s lazily when a mesh is fi
   - **Shared `solverGroup`:** Only set the same integer ID on tightly coupled identical-material sheets (e.g. a 3-layer stack of identical cotton squares).
 - **`collisionGroup` / `collisionMask`** (16-bit bitmasks, default `0xffff`): Two bodies, or a body and a collider, collide iff `(a.collisionGroup & b.collisionMask) !== 0 && (b.collisionGroup & a.collisionMask) !== 0`. Use this to keep inner-garment helper colliders from snagging an outer cape, or dispenser funnels from touching a cloth hammock.
 
+### 2.8 Deformable Animated Character Bodies (`addAnimatedBody`) & Live Surface Attachments
+
+When tight garments (corsets, belts, waistbands, straps) should visibly indent the character's surface in return (as in `examples/contour/`):
+
+- **Extract a clean manifold patch** of the character's skinned mesh where indentation occurs (e.g., waist/ribcage/hips), weld seams (`weldSurfaceMesh`), remove those triangles from the static `SkinnedMesh` index buffer so there is zero z-fighting, and pass the patch to `world.addAnimatedBody(...)`.
+- **Ramp `targetStiffnessScale` at the patch border**: use `1.0` across the soft interior and ramp smoothly (`2.5× -> 8× -> 28× -> 120×`) over 3 topological rings to the boundary so the deformable patch stitches seamlessly into the surrounding static `SkinnedMesh`.
+- **Choose `regularization: 'membrane'` (recommended)**: recomputes per-triangle animated rest shapes (`animBodyRestShape.wgsl`) every substep from the interpolated targets so skin stretches smoothly across indentations without stiffening during character bends.
+- **Anchor garments with `world.addSurfaceAttachment(...)`**: pins or tethers cloth vertices directly to barycentric points + local normal offsets on `AnimatedBody` triangles on GPU (`surfaceAttachments.wgsl`), tracking skin yield automatically without CPU readbacks.
+- **Update targets once per frame**: call `animBody.setTargetPositions(targets, { teleport })` once per render frame — `kinematicInterpolation: true` interpolates targets smoothly across all substeps inside 1 `GPUCommandEncoder`.
+
 ---
 
 ## 3. Safe SI Parameter Envelopes
@@ -265,8 +276,8 @@ world.on('contactOverflow', (ev) => {
 const diag = await world.readDiagnostics();
 console.log({
   nan: diag.nanDetected,
-  vtPairs: `${diag.activeVtPairs}/${diag.vtCapacity} (ov=${diag.vtOverflow})`,
-  eePairs: `${diag.activeEePairs}/${diag.eeCapacity} (ov=${diag.eeOverflow})`,
+  vtPairs: `${diag.activeVtPairs}/${diag.vtCapacity} (eval=${diag.evaluatedContactVtPairs}, ov=${diag.vtOverflow})`,
+  eePairs: `${diag.activeEePairs}/${diag.eeCapacity} (eval=${diag.evaluatedContactEePairs}, ov=${diag.eeOverflow})`,
   cullOverflow: diag.colliderCullOverflow,
   invertedTets: diag.invertedTetCount,
   maxSpeed: diag.maxSpeed,

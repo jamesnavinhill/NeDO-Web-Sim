@@ -38,6 +38,22 @@ fn quat_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
   return v + q.w * t + cross(q.xyz, t);
 }
 
+fn relative_rotation(a: vec4<f32>, bIn: vec4<f32>) -> vec4<f32> {
+  let d = dot(a, bIn);
+  let b = select(bIn, -bIn, d < 0.0);
+  let diff = b - a;
+  let ax = -a.x;
+  let ay = -a.y;
+  let az = -a.z;
+  let aw = a.w;
+  return vec4<f32>(
+    aw * diff.x + ax * diff.w + ay * diff.z - az * diff.y,
+    aw * diff.y - ax * diff.z + ay * diff.w + az * diff.x,
+    aw * diff.z + ax * diff.y - ay * diff.x + az * diff.w,
+    dot(a, b),
+  );
+}
+
 fn quat_to_rot_vec(qIn: vec4<f32>) -> vec3<f32> {
   let q = select(qIn, -qIn, qIn.w < 0.0);
   let vLen = length(q.xyz);
@@ -77,9 +93,17 @@ fn rigid_inertia_force(@builtin(global_invocation_id) gid: vec3<u32>) {
   let comStar = posStar + quat_rot(rotStar, com);
   let f = (comStar - comW) * (mass * fParams.invDt2);
 
-  let qDelta = quat_mul(quat_conj(rot), rotStar);
-  let rv = quat_to_rot_vec(qDelta) * fParams.invDt2;
-  let tauBody = vec3<f32>(dot(i0, rv), dot(i1, rv), dot(i2, rv));
+  // Differentiate 0.5 / dt^2 * ||log(R^T R_star)||_I^2 via inverse-transpose of SO(3) left Jacobian.
+  let theta = quat_to_rot_vec(relative_rotation(rot, rotStar));
+  let angle = length(theta);
+  var coeff = 1.0 / 12.0 + (angle * angle) / 720.0;
+  if (angle > 0.1) {
+    let half = 0.5 * angle;
+    coeff = (1.0 - half / tan(half)) / (angle * angle);
+  }
+  let iTheta = vec3<f32>(dot(i0, theta), dot(i1, theta), dot(i2, theta));
+  let turn = cross(theta, iTheta);
+  let tauBody = (iTheta + 0.5 * turn + coeff * cross(theta, turn)) * fParams.invDt2;
   let tau = quat_rot(rot, tauBody);
 
   bodyForceTorque[b * 2u] = vec4<f32>(f, 0.0);

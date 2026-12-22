@@ -33,6 +33,8 @@ fn predict_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let flags = bitcast<u32>(candPin[i].w);
   if ((flags & 0x8000u) != 0u) { return; }
+  // Animated deformable body vertices (posMass.w < 0.0) are predicted by animBodyPredict.wgsl
+  if (posMass[i].w < 0.0) { return; }
   let isPinned = (flags & 1u) != 0u;
   if (isPinned) {
     let pt = pinTargets[i].xyz;

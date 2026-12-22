@@ -11,16 +11,23 @@ import {
   JOINT_TYPE_REVOLUTE,
   accumulateJointForceCpu,
   applyRigidBodyUpdate,
+  bodyPoseChangeCpu,
   buildRigidFeaturesFromGradients,
   computeKappaAndJacobian,
   computeRightJacobianInverse,
   createRigidHistory,
+  evalBodyInertiaForce,
   evaluateRigidWorldUpdate,
   integrateRigidBody,
   mat3Invert,
+  quatFromAxisAngle,
   quatMul,
+  quatNormalize,
   quatRotate,
+  quatToRotVec,
+  relativeRotation,
   runRigidNnForward,
+  storeRigidHistory,
   transportRigidHistory,
   type CpuJoint,
   type Mat3,
@@ -505,5 +512,102 @@ describe('Joint analytical forces vs central finite differences', () => {
     expect(Math.abs(Jdiag[0] - (1 - 2 * s * s * invPiSq))).toBeLessThan(1e-6);
     expect(Math.abs(Jdiag[4] - (1 - 2 * s * s * invPiSq))).toBeLessThan(1e-6);
     expect(Math.abs(Jdiag[8] - (1 - 2 * s * s * invPiSq))).toBeLessThan(1e-6);
+  });
+
+  it('matches exact SO(3) negative gradient of anisotropic rotational inertia energy (< 1e-4) and gives exact zero at target', () => {
+    const dt = 0.01;
+    const invDt2 = 1 / (dt * dt);
+    const inertia: Mat3 = [0.001, 0, 0, 0, 0.003, 0, 0, 0, 0.0035];
+    const baseRot = quatNormalize([0.23, -0.31, 0.41, 0.82]);
+
+    const rotEnergy = (rot: Quat, rotStar: Quat): number => {
+      const th = quatToRotVec(relativeRotation(rot, rotStar));
+      const Ith0 = inertia[0] * th[0] + inertia[1] * th[1] + inertia[2] * th[2];
+      const Ith1 = inertia[3] * th[0] + inertia[4] * th[1] + inertia[5] * th[2];
+      const Ith2 = inertia[6] * th[0] + inertia[7] * th[1] + inertia[8] * th[2];
+      return 0.5 * invDt2 * (th[0] * Ith0 + th[1] * Ith1 + th[2] * Ith2);
+    };
+
+    // Test both large-angle (> 0.1 rad) and small-angle (<= 0.1 rad Taylor branch) relative rotations
+    const testRotVecs: Vec3[] = [
+      [0.35, -0.42, 0.28], // angle ~ 0.61 rad (non-trivial J_l^{-T} correction)
+      [0.04, -0.05, 0.03], // angle ~ 0.07 rad (Taylor series branch)
+    ];
+
+    for (const rv of testRotVecs) {
+      const ang = Math.hypot(rv[0], rv[1], rv[2]);
+      const dRot = quatFromAxisAngle([rv[0] / ang, rv[1] / ang, rv[2] / ang], ang);
+      const targetRot = quatNormalize(quatMul(baseRot, dRot));
+      const { torque } = evalBodyInertiaForce([0, 0, 0], baseRot, [0, 0, 0], targetRot, 1.0, 1.0, inertia, [0, 0, 0], dt);
+
+      const eps = 1e-6;
+      for (let axis = 0; axis < 3; axis++) {
+        const wP: Vec3 = [0, 0, 0];
+        const wM: Vec3 = [0, 0, 0];
+        wP[axis] = eps;
+        wM[axis] = -eps;
+        const rP = applyRigidBodyUpdate([0, 0, 0], baseRot, [0, 0, 0], [0, 0, 0], wP).rot;
+        const rM = applyRigidBodyUpdate([0, 0, 0], baseRot, [0, 0, 0], [0, 0, 0], wM).rot;
+        const fd = -(rotEnergy(rP, targetRot) - rotEnergy(rM, targetRot)) / (2 * eps);
+        expect(Math.abs(torque[axis] - fd)).toBeLessThan(Math.max(1e-5, Math.abs(fd) * 1e-4));
+      }
+    }
+
+    // Exact zero torque at identical and sign-flipped orientations (for RMS normalization stability)
+    const exactSame = evalBodyInertiaForce([0, 0, 0], baseRot, [0, 0, 0], baseRot, 1.0, 1.0, inertia, [0, 0, 0], dt);
+    const signFlip = evalBodyInertiaForce(
+      [0, 0, 0],
+      baseRot,
+      [0, 0, 0],
+      [-baseRot[0], -baseRot[1], -baseRot[2], -baseRot[3]],
+      1.0,
+      1.0,
+      inertia,
+      [0, 0, 0],
+      dt,
+    );
+    expect(exactSame.torque).toEqual([0, 0, 0]);
+    expect(signFlip.torque).toEqual([0, 0, 0]);
+  });
+
+  it('resets group history and log scales when storeRigidHistory receives non-finite newLogScale', async () => {
+    const weights = await loadRigidWeights('fp32');
+    const history = createRigidHistory(2, 1, weights);
+    history.lastGradient.fill(1.5);
+    history.lastUpdate.fill(0.5);
+    history.older.fill(0.25);
+    history.logScale[0] = -2.0;
+    history.logScale[1] = -3.0;
+
+    storeRigidHistory(
+      2,
+      1,
+      new Int32Array([0, 0]),
+      new Float32Array(12).fill(1),
+      new Float32Array(12).fill(0.2),
+      new Float32Array(12).fill(0.01),
+      new Float32Array([Number.NaN, -2.5]),
+      history,
+    );
+
+    expect(Array.from(history.lastGradient)).toEqual(new Array(12).fill(0));
+    expect(Array.from(history.lastUpdate)).toEqual(new Array(12).fill(0));
+    expect(history.logScale[0]).toBeCloseTo(history.initialLogScale[0], 6);
+    expect(history.logScale[1]).toBeCloseTo(history.initialLogScale[1], 6);
+  });
+
+  it('records exact zero rotation in bodyPoseChangeCpu for pure translations across arbitrary orientations', () => {
+    const quats: Quat[] = [
+      quatNormalize([0.1, -0.4, 0.7, 0.5]),
+      quatNormalize([-0.6, 0.2, -0.3, 0.7]),
+      quatNormalize([0.0, 0.0, 1.0, 0.0]),
+    ];
+    for (const q of quats) {
+      const { dx, w } = bodyPoseChangeCpu([0.1, 0.2, 0.3], q, [0.15, 0.18, 0.33], q, [0.02, -0.01, 0.03]);
+      expect(dx[0]).toBeCloseTo(0.05, 6);
+      expect(dx[1]).toBeCloseTo(-0.02, 6);
+      expect(dx[2]).toBeCloseTo(0.03, 6);
+      expect(w).toEqual([0, 0, 0]);
+    }
   });
 });

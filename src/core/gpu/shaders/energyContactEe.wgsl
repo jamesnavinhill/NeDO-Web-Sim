@@ -10,8 +10,8 @@ struct ContactEvalParams {
   edgeEps: f32,
   vtCap: u32,
   eeCap: u32,
-  _pad0: u32,
-  _pad1: u32,
+  bodyRadius: f32,
+  bodyStiffness: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: ContactEvalParams;
@@ -102,9 +102,9 @@ fn friction_grad(rel: vec3<f32>, n: vec3<f32>, muLoad: f32, eps: f32) -> vec3<f3
 
 @compute @workgroup_size(64)
 fn cloth_ee_gradient(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let count = min(counters[1], params.eeCap);
+  let count = min(counters[71], params.eeCap);
   let pairIdx = gid.x;
-  if (pairIdx >= count || params.stiffness <= 0.0) { return; }
+  if (pairIdx >= count || (params.stiffness <= 0.0 && params.bodyStiffness <= 0.0)) { return; }
 
   let pair = eePairs[pairIdx];
   let ea = surfEdges[pair.x];
@@ -119,13 +119,19 @@ fn cloth_ee_gradient(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pb0 = candPin[b0].xyz;
   let pb1 = candPin[b1].xyz;
 
+  let isCross = (posMass[a0].w < 0.0) || (posMass[b0].w < 0.0);
+  let k = select(params.stiffness, params.bodyStiffness, isCross);
+  if (k <= 0.0) { return; }
+  var r = select(params.radius, params.bodyRadius, isCross);
+  let rCustom = max(vertProps[a0].w, vertProps[b0].w);
+  if (isCross && rCustom > 0.0) { r = max(r, rCustom); }
+
   // Quick AABB reject
   let lo0 = min(pa0, pa1);
   let hi0 = max(pa0, pa1);
   let lo1 = min(pb0, pb1);
   let hi1 = max(pb0, pb1);
   let gapV = max(max(lo0 - hi1, lo1 - hi0), vec3<f32>(0.0));
-  let r = params.radius;
   if (dot(gapV, gapV) >= r * r) { return; }
 
   let st = closest_edge_edge(pa0, pa1, pb0, pb1, params.edgeEps);
@@ -135,7 +141,7 @@ fn cloth_ee_gradient(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let normal = sep / dist;
   let pen = r - dist;
-  let load = params.stiffness * (pen / r) * pen;
+  let load = k * (pen / r) * pen;
 
   let w = vec4<f32>(1.0 - st.x, st.x, st.y - 1.0, -st.y);
   let rel = w.x * (pa0 - posMass[a0].xyz)

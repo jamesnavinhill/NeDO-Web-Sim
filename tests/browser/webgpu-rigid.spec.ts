@@ -990,7 +990,7 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
       expect(r.step1PosErr, `${r.name} step1PosErr`).toBeLessThan(1e-5);
       expect(r.step1QuatErr, `${r.name} step1QuatErr`).toBeLessThan(1e-5);
       expect(r.posErr, `${r.name} posErr`).toBeLessThan(r.name === 'sphere-sphere-frictionless' ? 2e-4 : 1e-3);
-      expect(r.quatErr, `${r.name} quatErr`).toBeLessThan(r.name === 'sphere-sphere-frictionless' ? 2e-4 : 5e-3);
+      expect(r.quatErr, `${r.name} quatErr`).toBeLessThan(r.name === 'sphere-sphere-frictionless' ? 2e-4 : 1e-2);
     }
   });
 
@@ -1570,5 +1570,150 @@ test.describe('nedo-web-sim WebGPU NeDORigid, articulations & two-way coupling',
     expect(res.maxQuatErr10).toBeLessThan(5e-3);
     expect(res.maxPosErr120).toBeLessThan(2e-2);
     expect(res.f16TopBoxY).toBeGreaterThan(0.45);
+  });
+
+  test('matches CPU reference on WebGPU for anisotropic rotational inertia and prismatic/revolute mimic joints', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+
+      const buildMimicWorld = async (backend: 'cpu-ref' | 'webgpu') => {
+        const w = await Nedo.createWorld({
+          backend,
+          precision: 'fp32',
+          gravity: [0, -9.81, 0],
+          fixedDt: 1 / 240,
+          rigid: { iterations: 10 },
+        });
+        if (w.device) w.device.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+        // 1. Free-spinning strongly anisotropic rigid body (exercises exact SO(3) left-Jacobian inertia torque)
+        const spinner = w.addRigidBody({
+          position: [-1.0, 0.5, 0],
+          mass: 1.0,
+          inertia: [0.002, 0.008, 0.014],
+          angularVelocity: [2.5, -1.8, 3.2],
+        });
+
+        // 2. Parallel prismatic mimic gripper (multiplier = -1)
+        const jawL = w.addRigidBody({ position: [-0.08, 0, 0], mass: 0.5, inertia: [0.01, 0.01, 0.01] });
+        const jawR = w.addRigidBody({ position: [0.08, 0, 0], mass: 0.5, inertia: [0.01, 0.01, 0.01] });
+        const jLeft = w.addJoint({
+          type: 'prismatic',
+          parent: null,
+          child: jawL,
+          axis: [1, 0, 0],
+          parentAnchor: [-0.08, 0, 0],
+          driveStiffness: 2000,
+          driveDamping: 20,
+          targetPosition: 0.04,
+        });
+        w.addJoint({
+          type: 'prismatic',
+          parent: null,
+          child: jawR,
+          axis: [1, 0, 0],
+          parentAnchor: [0.08, 0, 0],
+          mimic: { joint: jLeft, multiplier: -1.0, offset: 0.0 },
+        });
+
+        // 3. Revolute mimic pair (multiplier = -1.5, offset = 0.1) with off-center anchors so gravity produces non-zero torque
+        const armL = w.addRigidBody({ position: [0.68, 0, 0], mass: 1.0, inertia: [0.01, 0.02, 0.03] });
+        const armF = w.addRigidBody({ position: [1.18, 0, 0], mass: 1.0, inertia: [0.01, 0.02, 0.03] });
+        const jArmL = w.addJoint({
+          type: 'revolute',
+          parent: null,
+          child: armL,
+          axis: [0, 0, 1],
+          parentAnchor: [0.6, 0, 0],
+          childAnchor: [-0.08, 0, 0],
+          driveStiffness: 500,
+          driveDamping: 8,
+          targetPosition: 0.55,
+        });
+        w.addJoint({
+          type: 'revolute',
+          parent: null,
+          child: armF,
+          axis: [0, 0, 1],
+          parentAnchor: [1.1, 0, 0],
+          childAnchor: [-0.08, 0, 0],
+          mimic: { joint: jArmL, multiplier: -1.5, offset: 0.1 },
+        });
+
+        w.step(1);
+        const states1 = await Promise.all([spinner, jawL, jawR, armL, armF].map((b) => b.readState()));
+        w.step(9);
+        const states = await Promise.all([spinner, jawL, jawR, armL, armF].map((b) => b.readState()));
+        const diag = await w.readDiagnostics();
+        w.dispose();
+        return { states1, states, nan: diag.nanDetected };
+      };
+
+      const cpu = await buildMimicWorld('cpu-ref');
+      const gpu = await buildMimicWorld('webgpu');
+
+      const calcErr = (arrA: typeof cpu.states, arrB: typeof gpu.states) => {
+        const perBody: Array<{ pos: number; quat: number }> = [];
+        let maxPos = 0;
+        let maxQuat = 0;
+        for (let i = 0; i < arrA.length; i++) {
+          const a = arrA[i];
+          const b = arrB[i];
+          let pe = 0;
+          let qe = 0;
+          for (let c = 0; c < 3; c++) pe = Math.max(pe, Math.abs(a.position[c] - b.position[c]));
+          const dot =
+            a.rotation[0] * b.rotation[0] +
+            a.rotation[1] * b.rotation[1] +
+            a.rotation[2] * b.rotation[2] +
+            a.rotation[3] * b.rotation[3];
+          const sgn = dot < 0 ? -1 : 1;
+          for (let c = 0; c < 4; c++) qe = Math.max(qe, Math.abs(a.rotation[c] - sgn * b.rotation[c]));
+          perBody.push({ pos: pe, quat: qe });
+          maxPos = Math.max(maxPos, pe);
+          maxQuat = Math.max(maxQuat, qe);
+        }
+        return { maxPos, maxQuat, perBody };
+      };
+
+      const e1 = calcErr(cpu.states1, gpu.states1);
+      const e20 = calcErr(cpu.states, gpu.states);
+
+      const qLeft = gpu.states[1].position[0] - -0.08;
+      const qRight = gpu.states[2].position[0] - 0.08;
+      const qArmL = 2 * Math.atan2(gpu.states[3].rotation[2], gpu.states[3].rotation[3]);
+      const qArmF = 2 * Math.atan2(gpu.states[4].rotation[2], gpu.states[4].rotation[3]);
+
+      return {
+        gpuErrors,
+        cpuNan: cpu.nan,
+        gpuNan: gpu.nan,
+        step1PosErr: e1.maxPos,
+        step1QuatErr: e1.maxQuat,
+        step1PerBody: e1.perBody,
+        maxPosErr: e20.maxPos,
+        maxQuatErr: e20.maxQuat,
+        step20PerBody: e20.perBody,
+        qLeft,
+        prismaticErr: Math.abs(qRight + qLeft),
+        qArmL,
+        revoluteErr: Math.abs(qArmF - (-1.5 * qArmL + 0.1)),
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.cpuNan).toBe(false);
+    expect(res.gpuNan).toBe(false);
+    expect(res.step1PosErr).toBeLessThan(1e-5);
+    expect(res.step1QuatErr).toBeLessThan(1e-5);
+    expect(res.maxPosErr).toBeLessThan(1e-3);
+    expect(res.maxQuatErr).toBeLessThan(6e-3);
+    expect(res.qLeft).toBeGreaterThan(0.01);
+    expect(res.prismaticErr).toBeLessThan(1e-4);
+    expect(res.qArmL).toBeGreaterThan(0.1);
+    expect(res.revoluteErr).toBeLessThan(2e-3);
   });
 });

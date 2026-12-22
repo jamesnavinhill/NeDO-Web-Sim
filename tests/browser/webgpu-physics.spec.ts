@@ -472,4 +472,77 @@ test.describe('nedo-web-sim WebGPU physics & contact integrity', () => {
     expect(res.endRelR).toBeGreaterThan(res.restRelR * 0.9);
     expect(res.endRelR).toBeLessThan(res.restRelR * 1.1);
   });
+
+  test('16-bucket distance partitioning skips out-of-range snapshot pairs while matching CPU oracle', async ({ page }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const opts = {
+        gravity: [0, -9.81, 0] as const,
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        contact: {
+          dat: true,
+          selfContact: true,
+          queryRadius: 0.03,
+          clothContactRadius: 0.002,
+          bodyContactRadius: 0.002,
+          clothContactStiffness: 1000,
+          refreshMode: 'dat-exact' as const,
+        },
+      };
+      const gpuErrors: string[] = [];
+      const gpuWorld = await Nedo.createWorld({ ...opts, backend: 'webgpu', precision: 'fp32' });
+      const cpuWorld = await Nedo.createWorld({ ...opts, backend: 'cpu-ref' });
+      gpuWorld.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      // Two parallel sheets in contact (offset slightly in XZ for generic non-degenerate triangle alignment),
+      // plus a third pinned sheet 18 mm above (< queryRadius 30 mm, >> clothContactRadius 2 mm).
+      const g0 = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 6, segmentsY: 6, center: [0, 0.2, 0], orientation: 'xz' });
+      const g1 = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 6, segmentsY: 6, center: [0.007, 0.2015, 0.005], orientation: 'xz' });
+      const g2 = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 6, segmentsY: 6, center: [0.003, 0.220, -0.004], orientation: 'xz' });
+
+      const gpuBodies = [g0, g1, g2].map((g) =>
+        gpuWorld.addCloth({ positions: g.positions, triangles: g.triangles, material: Nedo.ClothPresets.cotton, pinnedVertices: [0, 6] }),
+      );
+      const cpuBodies = [g0, g1, g2].map((g) =>
+        cpuWorld.addCloth({ positions: g.positions, triangles: g.triangles, material: Nedo.ClothPresets.cotton, pinnedVertices: [0, 6] }),
+      );
+
+      gpuWorld.step(4);
+      cpuWorld.step(4);
+
+      const diag = await gpuWorld.readDiagnostics();
+      let maxDiff = 0;
+      for (let b = 0; b < 3; b++) {
+        const gp = await gpuBodies[b].readPositions();
+        const cp = await cpuBodies[b].readPositions();
+        for (let i = 0; i < gp.length; i++) maxDiff = Math.max(maxDiff, Math.abs(gp[i] - cp[i]));
+      }
+      gpuWorld.dispose();
+      cpuWorld.dispose();
+      return {
+        gpuErrors,
+        nanDetected: diag.nanDetected,
+        activeVt: diag.activeVtPairs,
+        activeEe: diag.activeEePairs,
+        evalContactVt: diag.evaluatedContactVtPairs,
+        evalContactEe: diag.evaluatedContactEePairs,
+        evalDatVt: diag.evaluatedDatVtPairs,
+        evalDatEe: diag.evaluatedDatEePairs,
+        maxDiff,
+      };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.nanDetected).toBe(false);
+    expect(res.activeVt).toBeGreaterThan(100);
+    expect(res.activeEe).toBeGreaterThan(200);
+    // Out-of-range pairs from sheet g2 (18-20 mm away vs 2 mm contact radius) must be pruned!
+    expect(res.evalContactVt).toBeLessThan(res.activeVt);
+    expect(res.evalContactEe).toBeLessThan(res.activeEe);
+    expect(res.evalDatVt).toBeLessThan(res.activeVt);
+    expect(res.evalDatEe).toBeLessThan(res.activeEe);
+    // Exact numerical equivalence with unpruned CPU oracle
+    expect(res.maxDiff).toBeLessThan(1e-4);
+  });
 });

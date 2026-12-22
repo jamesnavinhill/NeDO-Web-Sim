@@ -1317,4 +1317,170 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
     }
     expect(report.renderContention.frameP50Ms).toBeGreaterThan(0);
   });
+
+  test('measures v0.7.0 deformable animated character body, distance-bucketed culling, and Contour showcase', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/tests/browser/harness.html');
+    await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+
+    const v07Report = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const caps = await Nedo.probeCapabilities();
+      const precs: ('fp32' | 'f16')[] = caps.shaderF16 ? ['fp32', 'f16'] : ['fp32'];
+
+      const rows: Array<{
+        scene: string;
+        precision: string;
+        verts: number;
+        msPerSubstep: number;
+        effectiveFps60Hz: number;
+        realTimeFactor: number;
+        activeVt: number;
+        evalVt: number;
+        activeEe: number;
+        evalEe: number;
+        maxIndentMm: number;
+        nanDetected: boolean;
+      }> = [];
+
+      // 1. Deformable Animated Character Body (35x50 = 1,836 verts) + Pre-Cinched Belt (48x8 = 384 verts)
+      for (const prec of precs) {
+        const w = await Nedo.createWorld({
+          precision: prec,
+          fixedDt: 1 / 180,
+          solverIterations: 6,
+          kinematicInterpolation: true,
+          contact: {
+            dat: true,
+            selfContact: true,
+            refreshMode: 'dat-exact',
+            queryRadius: 0.015,
+            clothContactRadius: 0.0025,
+            clothContactStiffness: 1800,
+            bodyContactRadius: 0.004,
+            bodyContactStiffness: 6000,
+          },
+        });
+
+        const torso = Nedo.createClothGrid({ width: 0.55, height: 0.45, segmentsX: 44, segmentsY: 40, center: [0, 0.5, 0] });
+        const anim = w.addAnimatedBody({
+          positions: torso.positions,
+          triangles: torso.triangles,
+          targetStiffness: 180,
+          membraneStiffness: 650,
+          regularization: 'membrane',
+          selfContact: false,
+        });
+        const belt = Nedo.createClothGrid({ width: 0.50, height: 0.12, segmentsX: 38, segmentsY: 8, center: [0, 0.515, 0] });
+        const cloth = w.addCloth({
+          positions: belt.positions,
+          triangles: belt.triangles,
+          material: { ...Nedo.ClothPresets.cotton, triKe: 4500 },
+          pinnedVertices: [0, 38],
+        });
+        cloth.applyForce([0, -25, 0]);
+
+        const movedTargets = new Float32Array(torso.positions);
+        w.step(15);
+        await w.device!.queue.onSubmittedWorkDone();
+
+        const benchSteps = 60;
+        const t0 = performance.now();
+        for (let f = 0; f < benchSteps / 3; f++) {
+          const dy = 0.004 * Math.sin(f * 0.25);
+          for (let i = 0; i < movedTargets.length; i += 3) movedTargets[i + 1] = torso.positions[i + 1] + dy;
+          anim.setTargetPositions(movedTargets);
+          w.step(3);
+        }
+        await w.device!.queue.onSubmittedWorkDone();
+        const totalMs = performance.now() - t0;
+        const diag = await w.readDiagnostics();
+        const metrics = await anim.readDeformationMetrics();
+        const msPerSubstep = totalMs / benchSteps;
+        rows.push({
+          scene: 'Animated Torso + Pressing Belt (2.2K)',
+          precision: prec,
+          verts: diag.vertexCount,
+          msPerSubstep: Number(msPerSubstep.toFixed(3)),
+          effectiveFps60Hz: Number((1000 / (msPerSubstep * 3)).toFixed(1)),
+          realTimeFactor: Number(((benchSteps / 180) / (totalMs / 1000)).toFixed(2)),
+          activeVt: diag.activeVtPairs,
+          evalVt: diag.evaluatedContactVtPairs,
+          activeEe: diag.activeEePairs,
+          evalEe: diag.evaluatedContactEePairs,
+          maxIndentMm: Number((metrics.maxDeviationM * 1000).toFixed(2)),
+          nanDetected: diag.nanDetected,
+        });
+        w.dispose();
+      }
+
+      return { rows };
+    });
+
+    // 2. Full Rendered Contour Showcase (real dancer GLB torso + corset + TSL heatmap)
+    await page.goto('/examples/contour/');
+    await page.waitForFunction(() => Boolean((window as unknown as { __contour?: { ready?: boolean } }).__contour?.ready), null, {
+      timeout: 60_000,
+    });
+    await page.waitForTimeout(1000);
+
+    const contour = await page.evaluate(async () => {
+      const c = (window as unknown as {
+        __contour: {
+          torsoVertCount: number;
+          corsetVertCount: number;
+          setPaused: (p: boolean) => void;
+          stepFixed: (n: number) => Promise<void>;
+          readMetrics: () => Promise<{ maxDeviationM: number; meanDeviationM: number }>;
+          diagnostics: () => Promise<{ activeVtPairs: number; evaluatedContactVtPairs: number; nanDetected: boolean }>;
+        };
+      }).__contour;
+
+      const dts: number[] = [];
+      let prev = performance.now();
+      const tEnd = prev + 2000;
+      await new Promise<void>((resolve) => {
+        const tick = (now: number) => {
+          dts.push(now - prev);
+          prev = now;
+          if (now < tEnd) requestAnimationFrame(tick);
+          else resolve();
+        };
+        requestAnimationFrame(tick);
+      });
+      dts.sort((a, b) => a - b);
+      const sum = dts.reduce((acc, x) => acc + x, 0);
+
+      c.setPaused(true);
+      const t0 = performance.now();
+      await c.stepFixed(60);
+      const physMs = (performance.now() - t0) / 60;
+      const metrics = await c.readMetrics();
+      const diag = await c.diagnostics();
+
+      return {
+        showcase: 'Contour (deformable dancer torso + corset)',
+        verts: c.torsoVertCount + c.corsetVertCount,
+        renderedAvgFps: Number((1000 / (sum / dts.length)).toFixed(1)),
+        renderedP50Ms: Number(dts[Math.floor(dts.length * 0.5)].toFixed(2)),
+        renderedP95Ms: Number(dts[Math.floor(dts.length * 0.95)].toFixed(2)),
+        physicsMsPerSubstep: Number(physMs.toFixed(3)),
+        maxIndentMm: Number((metrics.maxDeviationM * 1000).toFixed(2)),
+        activeVt: diag.activeVtPairs,
+        evalVt: diag.evaluatedContactVtPairs,
+        nanDetected: diag.nanDetected,
+      };
+    });
+
+    console.log('\n=== NEDO-WEB-SIM v0.7.0 BENCHMARKS ===');
+    console.log(JSON.stringify({ ...v07Report, contour }, null, 2));
+    for (const r of v07Report.rows) {
+      expect(r.nanDetected).toBe(false);
+      expect(r.msPerSubstep).toBeGreaterThan(0);
+    }
+    expect(contour.nanDetected).toBe(false);
+    expect(contour.maxIndentMm).toBeGreaterThan(2.0);
+  });
 });

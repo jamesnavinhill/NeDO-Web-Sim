@@ -7,6 +7,10 @@ import {
   ClothPresets,
   ConfigValidationError,
   SoftBodyPresets,
+  type AnimatedBody,
+  type AnimatedBodyDescriptor,
+  type AnimatedBodyMetrics,
+  type AnimatedBodyRegularization,
   type AttachmentDescriptor,
   type AttachmentHandle,
   type BodyReadbackStream,
@@ -40,6 +44,8 @@ import {
   type SpringHandle,
   type StitchDescriptor,
   type StitchHandle,
+  type SurfaceAttachmentDescriptor,
+  type SurfaceAttachmentHandle,
   type Vec3Tuple,
   type World,
   type WorldDiagnostics,
@@ -63,6 +69,7 @@ import {
   quatRotateInv,
   type CpuAttachment,
   type CpuJoint,
+  type CpuMimicJoint,
   type CpuRigidScene,
   type CpuRigidShape,
   type Mat3,
@@ -166,7 +173,7 @@ function packCollisionFilter(group: number, mask: number): number {
 
 interface InternalBodyRecord {
   id: number;
-  kind: 'cloth' | 'softbody';
+  kind: 'cloth' | 'softbody' | 'animated';
   label?: string;
   solverGroup: number;
   userSolverGroup?: number;
@@ -216,6 +223,34 @@ interface InternalBodyRecord {
   tetMat?: SoftBodyMaterial;
   tetDensity?: Float32Array;
   tetStiffnessScale?: Float32Array;
+  // Deformable animated character body state
+  animTargetStiffness?: number;
+  animVertexStiffnessScale?: Float32Array;
+  animMembraneStiffness?: number;
+  animRegularization?: AnimatedBodyRegularization;
+  animFriction?: number;
+  animContactRadius?: number;
+  animPrevTarget?: Float32Array;
+  animNextTarget?: Float32Array;
+  animTargetsDirty?: boolean;
+  animTargetsSnapPrev?: boolean;
+  animHasMotion?: boolean;
+}
+
+interface InternalSurfaceAttachment {
+  id: number;
+  body: InternalBodyRecord;
+  surfaceBody: InternalBodyRecord;
+  localVertex: number;
+  triangleIndex: number;
+  v0: number;
+  v1: number;
+  v2: number;
+  bary: [number, number, number];
+  localOffset: [number, number, number];
+  spring: InternalSpring;
+  enabled: boolean;
+  disposed: boolean;
 }
 
 interface PendingRangeImpulse {
@@ -308,6 +343,7 @@ interface StepInterpWindow {
   movedCols: boolean;
   movedPins: boolean;
   movedSprings: boolean;
+  movedAnim: boolean;
   isFirstBatch: boolean;
   isLastBatch: boolean;
 }
@@ -395,6 +431,9 @@ interface InternalJoint {
   driveKe: number;
   driveKd: number;
   restAngle: number;
+  mimicLeader?: InternalJoint;
+  mimicMultiplier: number;
+  mimicOffset: number;
   collideConnected: boolean;
   enabled: boolean;
   disposed: boolean;
@@ -505,10 +544,12 @@ export class NedoWorld implements World {
   private springs: InternalSpring[] = [];
   private springHandleMap = new WeakMap<SpringHandle, InternalSpring>();
   private movedSpringCount = 0;
+  private surfaceAttachments: InternalSurfaceAttachment[] = [];
   private stitches: InternalStitch[] = [];
   private rigidBodies: InternalRigidBody[] = [];
   private rigidHandleMap = new WeakMap<RigidBody, InternalRigidBody>();
   private joints: InternalJoint[] = [];
+  private jointHandleMap = new WeakMap<JointHandle, InternalJoint>();
   private attachments: InternalAttachment[] = [];
 
   private topologyDirty = false;
@@ -518,6 +559,8 @@ export class NedoWorld implements World {
   private materialDirty = false;
   private collidersDirty = false;
   private constraintsDirty = false;
+  private surfAttDirty = false;
+  private animTargetsDirty = false;
   private filtersDirty = false;
   private bodyFlagsDirty = false;
   private renderExportStale = false;
@@ -551,6 +594,9 @@ export class NedoWorld implements World {
   private springScratchU32 = new Uint32Array(this.springScratch.buffer);
   private stitchScratch = new Float32Array(64 * 8);
   private stitchScratchU32 = new Uint32Array(this.stitchScratch.buffer);
+  private surfAttScratch = new Float32Array(64 * 12);
+  private surfAttScratchU32 = new Uint32Array(this.surfAttScratch.buffer);
+  private animTargetScratch = new Float32Array(0);
   private readonly _stepExportOpts: { exportRender: boolean } = { exportRender: true };
   private readonly _stepInterpWindow: StepInterpWindow = {
     stepOffset: 0,
@@ -558,6 +604,7 @@ export class NedoWorld implements World {
     movedCols: false,
     movedPins: false,
     movedSprings: false,
+    movedAnim: false,
     isFirstBatch: true,
     isLastBatch: true,
   };
@@ -586,6 +633,9 @@ export class NedoWorld implements World {
     numNonPlaneColliders: 0,
     numSprings: 0,
     numStitches: 0,
+    numSurfaceAttachments: 0,
+    animInterpAlpha: 1.0,
+    hasAnimatedLaplacian: false,
     aabbPad: 0.06,
     sleepingEnabled: false,
     sleepSpeedThreshold: 0.01,
@@ -1443,6 +1493,8 @@ export class NedoWorld implements World {
       this.materialDirty ||
       this.collidersDirty ||
       this.constraintsDirty ||
+      this.surfAttDirty ||
+      this.animTargetsDirty ||
       this.filtersDirty ||
       this.pendingPatchCount > 0 ||
       this.pendingRangeImpulses.length > 0
@@ -1968,7 +2020,142 @@ export class NedoWorld implements World {
     return handle;
   }
 
-  private createBodyHandle(rec: InternalBodyRecord): ClothBody | SoftBody {
+  addAnimatedBody(desc: AnimatedBodyDescriptor): AnimatedBody {
+    this.assertNotDisposed();
+    if (this.bodies.length >= MAX_DEFORMABLE_BODIES) {
+      throw new ConfigValidationError(
+        `World supports at most ${MAX_DEFORMABLE_BODIES} deformable bodies per instance (12-bit GPU body index).`,
+      );
+    }
+    const targetStiffness = desc.targetStiffness ?? 100.0;
+    const membraneStiffness = desc.membraneStiffness ?? 800.0;
+    const regularization: AnimatedBodyRegularization = desc.regularization ?? 'membrane';
+    const friction = desc.friction ?? 0.5;
+    const contactRadius = desc.contactRadius ?? 0;
+
+    if (!Number.isFinite(targetStiffness) || targetStiffness < 0) {
+      throw new ConfigValidationError(`AnimatedBody targetStiffness must be finite and >= 0 (got ${targetStiffness}).`);
+    }
+    if (!Number.isFinite(membraneStiffness) || membraneStiffness < 0) {
+      throw new ConfigValidationError(`AnimatedBody membraneStiffness must be finite and >= 0 (got ${membraneStiffness}).`);
+    }
+    if (regularization !== 'membrane' && regularization !== 'laplacian' && regularization !== 'none') {
+      throw new ConfigValidationError(`AnimatedBody regularization must be 'membrane', 'laplacian', or 'none'.`);
+    }
+    if (!Number.isFinite(friction) || friction < 0) {
+      throw new ConfigValidationError(`AnimatedBody friction must be finite and >= 0 (got ${friction}).`);
+    }
+    if (!Number.isFinite(contactRadius) || contactRadius < 0) {
+      throw new ConfigValidationError(`AnimatedBody contactRadius must be finite and >= 0 (got ${contactRadius}).`);
+    }
+
+    const topo = buildClothTopology(desc.positions, desc.triangles, false);
+    const N = topo.numVertices;
+    const rest = new Float32Array(desc.positions);
+    const initPos = new Float32Array(rest);
+    const initVel = new Float32Array(N * 3);
+
+    let stiffnessScale: Float32Array | undefined;
+    if (desc.vertexStiffnessScale) {
+      if (desc.vertexStiffnessScale.length !== N) {
+        throw new ConfigValidationError(
+          `AnimatedBody vertexStiffnessScale length (${desc.vertexStiffnessScale.length}) must equal vertexCount (${N}).`,
+        );
+      }
+      stiffnessScale = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        const s = desc.vertexStiffnessScale[i];
+        if (!Number.isFinite(s) || s < 0) {
+          throw new ConfigValidationError(`AnimatedBody vertexStiffnessScale[${i}] must be finite and >= 0 (got ${s}).`);
+        }
+        stiffnessScale[i] = s;
+      }
+    }
+
+    // Negative posMass.w encodes animated-body vertex stiffness (-kTarget * scale[i])
+    const masses = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const kEff = targetStiffness * (stiffnessScale ? stiffnessScale[i] : 1.0);
+      masses[i] = -Math.max(kEff, 1e-20);
+    }
+
+    const pinned = new Uint8Array(N);
+    const pinTargets = new Float32Array(initPos);
+    if (desc.pinnedVertices) {
+      for (let k = 0; k < desc.pinnedVertices.length; k++) {
+        const idx = desc.pinnedVertices[k];
+        if (!Number.isInteger(idx) || idx < 0 || idx >= N) {
+          throw new ConfigValidationError(`Pinned vertex index ${idx} must be an integer in [0, ${N}).`);
+        }
+        pinned[idx] = 1;
+      }
+    }
+
+    const rec: InternalBodyRecord = {
+      id: this.nextId++,
+      kind: 'animated',
+      label: desc.label,
+      solverGroup: 0,
+      userSolverGroup: desc.solverGroup,
+      selfContact: desc.selfContact ?? false,
+      restExclusionRadius: 0,
+      collisionGroup: validateCollisionBits(desc.collisionGroup, 'animatedBody.collisionGroup'),
+      collisionMask: validateCollisionBits(desc.collisionMask, 'animatedBody.collisionMask'),
+      vertexCount: N,
+      vertOffset: 0,
+      tetOffset: 0,
+      enabled: desc.enabled ?? true,
+      renderExport: desc.renderExport ?? true,
+      explicitRenderExport: desc.renderExport !== undefined,
+      embeddedSkinRefs: 0,
+      directRenderRefs: 0,
+      readbackStreamRefs: 0,
+      flagsDirty: false,
+      wakeNeighborsPending: false,
+      stateEpoch: 0,
+      aabbGpuEpoch: -1,
+      disposed: false,
+      hasLiveState: false,
+      extForceDirtyMin: Infinity,
+      extForceDirtyMax: -1,
+      hasActiveExtForce: false,
+      restPositions: rest,
+      initialPositions: new Float32Array(initPos),
+      positions: initPos,
+      velocities: initVel,
+      masses,
+      pinned,
+      pinTargets,
+      prevPinTargets: new Float32Array(pinTargets),
+      movedPins: new Uint32Array(N),
+      pinMovedMark: new Uint8Array(N),
+      pinCapturedOnGpu: new Uint8Array(N),
+      movedPinCount: 0,
+      activeMovedPinCount: 0,
+      extForces: new Float32Array(N * 3),
+      clothTopo: topo,
+      animTargetStiffness: targetStiffness,
+      animVertexStiffnessScale: stiffnessScale,
+      animMembraneStiffness: membraneStiffness,
+      animRegularization: regularization,
+      animFriction: friction,
+      animContactRadius: contactRadius,
+      animPrevTarget: new Float32Array(initPos),
+      animNextTarget: new Float32Array(initPos),
+      animTargetsDirty: false,
+      animTargetsSnapPrev: false,
+      animHasMotion: false,
+    };
+
+    this.bodies.push(rec);
+    this.topologyDirty = true;
+
+    const handle = this.createBodyHandle(rec) as AnimatedBody;
+    this.bodyHandleMap.set(handle, rec);
+    return handle;
+  }
+
+  private createBodyHandle(rec: InternalBodyRecord): ClothBody | SoftBody | AnimatedBody {
     const world = this;
     const base: DeformableBody = {
       id: rec.id,
@@ -2202,14 +2389,23 @@ export class NedoWorld implements World {
           if (vertexIndex < rec.extForceDirtyMin) rec.extForceDirtyMin = vertexIndex;
           if (vertexIndex > rec.extForceDirtyMax) rec.extForceDirtyMax = vertexIndex;
         } else {
-          let totalMass = 0;
-          for (let i = 0; i < rec.vertexCount; i++) totalMass += rec.masses[i];
-          const invM = totalMass > 0 ? 1 / totalMass : 1 / rec.vertexCount;
-          for (let i = 0; i < rec.vertexCount; i++) {
-            const w = rec.masses[i] * invM;
-            rec.extForces[i * 3] += force[0] * w;
-            rec.extForces[i * 3 + 1] += force[1] * w;
-            rec.extForces[i * 3 + 2] += force[2] * w;
+          if (rec.kind === 'animated') {
+            const w = 1 / Math.max(1, rec.vertexCount);
+            for (let i = 0; i < rec.vertexCount; i++) {
+              rec.extForces[i * 3] += force[0] * w;
+              rec.extForces[i * 3 + 1] += force[1] * w;
+              rec.extForces[i * 3 + 2] += force[2] * w;
+            }
+          } else {
+            let totalMass = 0;
+            for (let i = 0; i < rec.vertexCount; i++) totalMass += rec.masses[i];
+            const invM = totalMass > 0 ? 1 / totalMass : 1 / rec.vertexCount;
+            for (let i = 0; i < rec.vertexCount; i++) {
+              const w = rec.masses[i] * invM;
+              rec.extForces[i * 3] += force[0] * w;
+              rec.extForces[i * 3 + 1] += force[1] * w;
+              rec.extForces[i * 3 + 2] += force[2] * w;
+            }
           }
           rec.extForceDirtyMin = 0;
           rec.extForceDirtyMax = rec.vertexCount - 1;
@@ -2290,7 +2486,7 @@ export class NedoWorld implements World {
         world.wakeGroup(rec.solverGroup);
 
         if (vertexIndex !== undefined) {
-          const invM = 1.0 / Math.max(rec.masses[vertexIndex], 1e-12);
+          const invM = rec.kind === 'animated' ? 1.0 : 1.0 / Math.max(rec.masses[vertexIndex], 1e-12);
           const dvx = impulse[0] * invM;
           const dvy = impulse[1] * invM;
           const dvz = impulse[2] * invM;
@@ -2313,7 +2509,11 @@ export class NedoWorld implements World {
           }
         } else {
           let totalMass = 0;
-          for (let i = 0; i < rec.vertexCount; i++) totalMass += rec.masses[i];
+          if (rec.kind === 'animated') {
+            totalMass = rec.vertexCount;
+          } else {
+            for (let i = 0; i < rec.vertexCount; i++) totalMass += rec.masses[i];
+          }
           const invM = 1.0 / Math.max(totalMass, 1e-12);
           const dvx = impulse[0] * invM;
           const dvy = impulse[1] * invM;
@@ -2712,6 +2912,13 @@ export class NedoWorld implements World {
         // vertices never snap or interpolate back to stale pre-reset poses!
         rec.pinTargets.set(rec.positions);
         rec.prevPinTargets.set(rec.positions);
+        if (rec.kind === 'animated' && rec.animPrevTarget && rec.animNextTarget) {
+          rec.animPrevTarget.set(rec.positions);
+          rec.animNextTarget.set(rec.positions);
+          rec.animTargetsDirty = false;
+          rec.animTargetsSnapPrev = false;
+          rec.animHasMotion = false;
+        }
         rec.pinMovedMark.fill(0);
         rec.pinCapturedOnGpu.fill(0);
         rec.movedPinCount = 0;
@@ -2728,7 +2935,7 @@ export class NedoWorld implements World {
           const cp = new Float32Array(rec.vertexCount * 4);
           const pt = new Float32Array(rec.vertexCount * 4);
           const cpU32 = new Uint32Array(cp.buffer);
-          const isSurf = rec.kind === 'cloth' ? null : new Uint8Array(rec.vertexCount);
+          const isSurf = rec.kind === 'softbody' ? new Uint8Array(rec.vertexCount) : null;
           if (isSurf && rec.tetTopo) {
             for (let k = 0; k < rec.tetTopo.surfaceVertexIds.length; k++) {
               isSurf[rec.tetTopo.surfaceVertexIds[k]] = 1;
@@ -2784,6 +2991,7 @@ export class NedoWorld implements World {
             bodyIdx,
             world.sleepingCfg.enabled,
             wakePad,
+            rec.kind === 'animated' ? pt : undefined,
           );
         } else if (!world.topologyDirty && rec.hasLiveState && world.cpuState) {
           const vo3 = rec.vertOffset * 3;
@@ -2791,6 +2999,10 @@ export class NedoWorld implements World {
           world.cpuState.pinTargets.set(rec.pinTargets, vo3);
           world.cpuState.velocities.set(rec.velocities, vo3);
           world.cpuState.prevVelocities.set(rec.velocities, vo3);
+          if (rec.kind === 'animated' && world.cpuState.animPrevTarget && world.cpuState.animNextTarget) {
+            world.cpuState.animPrevTarget.set(rec.positions, vo3);
+            world.cpuState.animNextTarget.set(rec.positions, vo3);
+          }
           world.cpuState.externalForces.fill(0, vo3, vo3 + rec.vertexCount * 3);
           world.cpuState.history.lastGradient.fill(0, vo3, vo3 + rec.vertexCount * 3);
           world.cpuState.history.lastUpdate.fill(0, vo3, vo3 + rec.vertexCount * 3);
@@ -2836,6 +3048,110 @@ export class NedoWorld implements World {
           world.materialDirty = true;
         },
       })) as ClothBody;
+    }
+
+    if (rec.kind === 'animated') {
+      return Object.defineProperties(base, Object.getOwnPropertyDescriptors({
+        kind: 'animated' as const,
+        triangleCount: rec.clothTopo!.numFaces,
+        get targetStiffness() { return rec.animTargetStiffness!; },
+        get membraneStiffness() { return rec.animMembraneStiffness!; },
+        get regularization() { return rec.animRegularization!; },
+        get friction() { return rec.animFriction!; },
+        setTargetPositions(positions: Float32Array, options?: KinematicTransformOptions) {
+          if (rec.disposed || world._isDisposed) return;
+          const expected = rec.vertexCount * 3;
+          if (positions.length < expected) {
+            throw new ConfigValidationError(
+              `AnimatedBody.setTargetPositions expected Float32Array of length >= ${expected}, got ${positions.length}.`,
+            );
+          }
+          for (let i = 0; i < expected; i++) {
+            if (!Number.isFinite(positions[i])) {
+              throw new ConfigValidationError(`AnimatedBody.setTargetPositions positions[${i}] must be finite.`);
+            }
+          }
+          rec.animNextTarget!.set(positions.subarray(0, expected));
+          const snap = options?.teleport === true;
+          if (snap) {
+            rec.animPrevTarget!.set(rec.animNextTarget!);
+            rec.animTargetsSnapPrev = true;
+            rec.animHasMotion = false;
+          } else {
+            rec.animHasMotion = true;
+          }
+          rec.animTargetsDirty = true;
+          world.animTargetsDirty = true;
+          world.wakeGroup(rec.solverGroup);
+        },
+        setTargetStiffness(stiffness: number) {
+          if (rec.disposed || world._isDisposed) return;
+          if (!Number.isFinite(stiffness) || stiffness < 0) {
+            throw new ConfigValidationError(`AnimatedBody targetStiffness must be finite and >= 0 (got ${stiffness}).`);
+          }
+          rec.animTargetStiffness = stiffness;
+          const sc = rec.animVertexStiffnessScale;
+          for (let i = 0; i < rec.vertexCount; i++) {
+            rec.masses[i] = -Math.max(stiffness * (sc ? sc[i] : 1.0), 1e-20);
+          }
+          if (rec.hasLiveState) {
+            if (world.gpu) {
+              for (let i = 0; i < rec.vertexCount; i++) {
+                world.queueMassPatch(rec.vertOffset + i, rec.masses[i]);
+              }
+            } else if (world.cpuState) {
+              world.cpuState.masses.set(rec.masses, rec.vertOffset);
+            }
+          }
+          world.wakeGroup(rec.solverGroup);
+        },
+        setMembraneStiffness(stiffness: number) {
+          if (rec.disposed || world._isDisposed) return;
+          if (!Number.isFinite(stiffness) || stiffness < 0) {
+            throw new ConfigValidationError(`AnimatedBody membraneStiffness must be finite and >= 0 (got ${stiffness}).`);
+          }
+          rec.animMembraneStiffness = stiffness;
+          world.materialDirty = true;
+          world.wakeGroup(rec.solverGroup);
+        },
+        setRegularization(mode: AnimatedBodyRegularization) {
+          if (rec.disposed || world._isDisposed) return;
+          if (mode !== 'membrane' && mode !== 'laplacian' && mode !== 'none') {
+            throw new ConfigValidationError(`AnimatedBody regularization must be 'membrane', 'laplacian', or 'none'.`);
+          }
+          rec.animRegularization = mode;
+          world.materialDirty = true;
+          world.wakeGroup(rec.solverGroup);
+        },
+        setFriction(friction: number) {
+          if (rec.disposed || world._isDisposed) return;
+          if (!Number.isFinite(friction) || friction < 0) {
+            throw new ConfigValidationError(`AnimatedBody friction must be finite and >= 0 (got ${friction}).`);
+          }
+          rec.animFriction = friction;
+          world.materialDirty = true;
+          world.wakeGroup(rec.solverGroup);
+        },
+        async readDeformationMetrics(): Promise<AnimatedBodyMetrics> {
+          const live = await base.readPositions();
+          const tgt = rec.animNextTarget!;
+          let maxDev = 0;
+          let sumDev = 0;
+          let indented = 0;
+          for (let i = 0; i < rec.vertexCount; i++) {
+            const o = i * 3;
+            const d = Math.hypot(live[o] - tgt[o], live[o + 1] - tgt[o + 1], live[o + 2] - tgt[o + 2]);
+            if (d > maxDev) maxDev = d;
+            sumDev += d;
+            if (d > 1e-4) indented++;
+          }
+          return {
+            maxDeviationM: maxDev,
+            meanDeviationM: rec.vertexCount > 0 ? sumDev / rec.vertexCount : 0,
+            indentedVertexCount: indented,
+          };
+        },
+      })) as AnimatedBody;
     }
 
     return Object.defineProperties(base, Object.getOwnPropertyDescriptors({
@@ -2886,6 +3202,23 @@ export class NedoWorld implements World {
       }
     }
     this.springs = this.springs.filter((s) => s.body !== rec);
+    if (this.surfaceAttachments.length > 0) {
+      let removedAny = false;
+      for (let i = 0; i < this.surfaceAttachments.length; i++) {
+        const a = this.surfaceAttachments[i];
+        if (a.body === rec || a.surfaceBody === rec) {
+          a.enabled = false;
+          a.disposed = true;
+          a.spring.enabled = false;
+          removedAny = true;
+        }
+      }
+      if (removedAny) {
+        this.springs = this.springs.filter((s) => s.enabled || this.surfaceAttachments.every((a) => a.spring !== s));
+        this.surfaceAttachments = this.surfaceAttachments.filter((a) => !a.disposed);
+        this.surfAttDirty = true;
+      }
+    }
     for (let i = 0; i < this.stitches.length; i++) {
       const s = this.stitches[i];
       if (s.bodyA === rec || s.bodyB === rec) {
@@ -3351,6 +3684,11 @@ export class NedoWorld implements World {
       if (j.parent === rec || j.child === rec) j.disposed = true;
     }
     this.joints = this.joints.filter((j) => !j.disposed);
+    for (const j of this.joints) {
+      if (j.mimicLeader && j.mimicLeader.disposed) {
+        j.mimicLeader = undefined;
+      }
+    }
     for (const a of this.attachments) {
       if (a.body === rec) {
         this.releaseAttachmentCapture(a);
@@ -3424,6 +3762,36 @@ export class NedoWorld implements World {
     const driveKe = desc.driveStiffness ?? 0.0;
     const driveKd = desc.driveDamping ?? 0.0;
 
+    let mimicLeader: InternalJoint | undefined;
+    let mimicMultiplier = 1.0;
+    let mimicOffset = 0.0;
+    if (desc.mimic !== undefined) {
+      if (desc.type !== 'revolute' && desc.type !== 'prismatic') {
+        throw new ConfigValidationError(
+          `Joint mimic is only supported for 'revolute' and 'prismatic' joints (got '${desc.type}').`,
+        );
+      }
+      const leaderRec = this.jointHandleMap.get(desc.mimic.joint);
+      if (!leaderRec || leaderRec.disposed) {
+        throw new ConfigValidationError(
+          'Joint mimic leader does not belong to this World or was disposed.',
+        );
+      }
+      if (leaderRec.type !== desc.type) {
+        throw new ConfigValidationError(
+          `Joint mimic leader type ('${leaderRec.type}') must match follower type ('${desc.type}').`,
+        );
+      }
+      mimicMultiplier = desc.mimic.multiplier ?? 1.0;
+      mimicOffset = desc.mimic.offset ?? 0.0;
+      if (!Number.isFinite(mimicMultiplier) || !Number.isFinite(mimicOffset)) {
+        throw new ConfigValidationError(
+          `Joint mimic multiplier (${mimicMultiplier}) and offset (${mimicOffset}) must be finite numbers.`,
+        );
+      }
+      mimicLeader = leaderRec;
+    }
+
     const id = this.nextId++;
     const rec: InternalJoint = {
       id,
@@ -3451,6 +3819,9 @@ export class NedoWorld implements World {
       driveKe,
       driveKd,
       restAngle: 0.0,
+      mimicLeader,
+      mimicMultiplier,
+      mimicOffset,
       collideConnected: desc.collideConnected ?? false,
       enabled: desc.enabled ?? true,
       disposed: false,
@@ -3460,7 +3831,7 @@ export class NedoWorld implements World {
     this.markRigidTopologyDirty();
 
     const world = this;
-    return {
+    const handle: JointHandle = {
       id,
       type: rec.type,
       label: rec.label,
@@ -3503,9 +3874,16 @@ export class NedoWorld implements World {
         if (rec.disposed) return;
         rec.disposed = true;
         world.joints = world.joints.filter((j) => j !== rec);
+        for (const j of world.joints) {
+          if (j.mimicLeader === rec) {
+            j.mimicLeader = undefined;
+          }
+        }
         world.markRigidTopologyDirty();
       },
     };
+    this.jointHandleMap.set(handle, rec);
+    return handle;
   }
 
   private releaseAttachmentCapture(attachment: InternalAttachment): void {
@@ -4008,6 +4386,150 @@ export class NedoWorld implements World {
     return handle;
   }
 
+  addSurfaceAttachment(desc: SurfaceAttachmentDescriptor): SurfaceAttachmentHandle {
+    this.assertNotDisposed();
+    const bodyRec = this.bodyHandleMap.get(desc.body);
+    const surfRec = this.bodyHandleMap.get(desc.surfaceBody);
+    if (!bodyRec || bodyRec.disposed || !surfRec || surfRec.disposed) {
+      throw new ConfigValidationError('addSurfaceAttachment: both `body` and `surfaceBody` must belong to this World and not be disposed.');
+    }
+    if (!Number.isInteger(desc.vertexIndex) || desc.vertexIndex < 0 || desc.vertexIndex >= bodyRec.vertexCount) {
+      throw new ConfigValidationError(
+        `addSurfaceAttachment: vertexIndex (${desc.vertexIndex}) must be an integer in [0, ${bodyRec.vertexCount}).`,
+      );
+    }
+    const surfFaces = surfRec.clothTopo ? surfRec.clothTopo.faces : surfRec.tetTopo?.surfaceFaces;
+    const triCount = surfFaces ? Math.floor(surfFaces.length / 3) : 0;
+    if (!surfFaces || !Number.isInteger(desc.triangleIndex) || desc.triangleIndex < 0 || desc.triangleIndex >= triCount) {
+      throw new ConfigValidationError(
+        `addSurfaceAttachment: triangleIndex (${desc.triangleIndex}) must be an integer in [0, ${triCount}).`,
+      );
+    }
+    const [w0, w1, w2] = desc.barycentric;
+    if (!Number.isFinite(w0) || !Number.isFinite(w1) || !Number.isFinite(w2)) {
+      throw new ConfigValidationError('addSurfaceAttachment: barycentric weights must be finite.');
+    }
+    const off: [number, number, number] = desc.localOffset
+      ? [desc.localOffset[0], desc.localOffset[1], desc.localOffset[2]]
+      : [0, 0, 0];
+    if (!Number.isFinite(off[0]) || !Number.isFinite(off[1]) || !Number.isFinite(off[2])) {
+      throw new ConfigValidationError('addSurfaceAttachment: localOffset must be finite.');
+    }
+    const stiffness = desc.stiffness ?? 1000;
+    const maxForce = Math.max(0, desc.maxForce ?? 0);
+    const damping = Math.max(0, desc.damping ?? 0);
+    if (!Number.isFinite(stiffness) || stiffness < 0) {
+      throw new ConfigValidationError(`addSurfaceAttachment: stiffness must be finite and >= 0 (got ${stiffness}).`);
+    }
+    const enabled = desc.enabled ?? true;
+    const v0 = surfFaces[desc.triangleIndex * 3];
+    const v1 = surfFaces[desc.triangleIndex * 3 + 1];
+    const v2 = surfFaces[desc.triangleIndex * 3 + 2];
+
+    // Compute initial target from surfaceBody positions
+    const spPos = surfRec.positions;
+    const p0x = spPos[v0 * 3], p0y = spPos[v0 * 3 + 1], p0z = spPos[v0 * 3 + 2];
+    const p1x = spPos[v1 * 3], p1y = spPos[v1 * 3 + 1], p1z = spPos[v1 * 3 + 2];
+    const p2x = spPos[v2 * 3], p2y = spPos[v2 * 3 + 1], p2z = spPos[v2 * 3 + 2];
+    const e1x = p1x - p0x, e1y = p1y - p0y, e1z = p1z - p0z;
+    const l1 = Math.max(Math.hypot(e1x, e1y, e1z), 1e-12);
+    const f1x = e1x / l1, f1y = e1y / l1, f1z = e1z / l1;
+    const e2x = p2x - p0x, e2y = p2y - p0y, e2z = p2z - p0z;
+    const nrx = f1y * e2z - f1z * e2y, nry = f1z * e2x - f1x * e2z, nrz = f1x * e2y - f1y * e2x;
+    const nl = Math.max(Math.hypot(nrx, nry, nrz), 1e-12);
+    const nx = nrx / nl, ny = nry / nl, nz = nrz / nl;
+    const s2x = ny * f1z - nz * f1y, s2y = nz * f1x - nx * f1z, s2z = nx * f1y - ny * f1x;
+    const tx = w0 * p0x + w1 * p1x + w2 * p2x + off[0] * f1x + off[1] * s2x + off[2] * nx;
+    const ty = w0 * p0y + w1 * p1y + w2 * p2y + off[0] * f1y + off[1] * s2y + off[2] * ny;
+    const tz = w0 * p0z + w1 * p1z + w2 * p2z + off[0] * f1z + off[1] * s2z + off[2] * nz;
+
+    const spring: InternalSpring = {
+      id: this.nextId++,
+      body: bodyRec,
+      localVerts: [desc.vertexIndex, 0, 0, 0],
+      weights: [1, 0, 0, 0],
+      target: [tx, ty, tz],
+      prevTarget: [tx, ty, tz],
+      interpStart: [tx, ty, tz],
+      interpEnd: [tx, ty, tz],
+      moved: false,
+      stiffness,
+      maxForce,
+      damping,
+      enabled,
+    };
+    this.springs.push(spring);
+
+    const att: InternalSurfaceAttachment = {
+      id: this.nextId++,
+      body: bodyRec,
+      surfaceBody: surfRec,
+      localVertex: desc.vertexIndex,
+      triangleIndex: desc.triangleIndex,
+      v0,
+      v1,
+      v2,
+      bary: [w0, w1, w2],
+      localOffset: off,
+      spring,
+      enabled,
+      disposed: false,
+    };
+    this.surfaceAttachments.push(att);
+    this.constraintsDirty = true;
+    this.surfAttDirty = true;
+    this.wakeGroup(bodyRec.solverGroup);
+    this.wakeGroup(surfRec.solverGroup);
+
+    const world = this;
+    return {
+      id: att.id,
+      body: desc.body,
+      surfaceBody: desc.surfaceBody,
+      get isDisposed() {
+        return att.disposed || world._isDisposed;
+      },
+      setStiffness(k: number) {
+        if (att.disposed || world._isDisposed) return;
+        if (!Number.isFinite(k) || k < 0) {
+          throw new ConfigValidationError(`SurfaceAttachment stiffness must be finite and >= 0 (got ${k}).`);
+        }
+        att.spring.stiffness = k;
+        world.constraintsDirty = true;
+        world.wakeGroup(bodyRec.solverGroup);
+      },
+      setLocalOffset(offset: Vec3Tuple) {
+        if (att.disposed || world._isDisposed) return;
+        att.localOffset[0] = offset[0];
+        att.localOffset[1] = offset[1];
+        att.localOffset[2] = offset[2];
+        world.surfAttDirty = true;
+        world.wakeGroup(bodyRec.solverGroup);
+      },
+      setEnabled(en: boolean) {
+        if (att.disposed || world._isDisposed) return;
+        att.enabled = en;
+        att.spring.enabled = en;
+        world.constraintsDirty = true;
+        world.surfAttDirty = true;
+        world.wakeGroup(bodyRec.solverGroup);
+      },
+      dispose() {
+        if (att.disposed) return;
+        att.disposed = true;
+        att.enabled = false;
+        att.spring.enabled = false;
+        world.springs = world.springs.filter((s) => s !== att.spring);
+        world.surfaceAttachments = world.surfaceAttachments.filter((a) => a !== att);
+        if (!world._isDisposed) {
+          world.constraintsDirty = true;
+          world.surfAttDirty = true;
+          if (!bodyRec.disposed) world.wakeGroup(bodyRec.solverGroup);
+        }
+      },
+    };
+  }
+
   private updateSpringTarget(sp: InternalSpring, tx: number, ty: number, tz: number, teleport: boolean): void {
     sp.target[0] = tx;
     sp.target[1] = ty;
@@ -4226,7 +4748,9 @@ export class NedoWorld implements World {
       b.tetOffset = numTets;
       if (b.clothTopo) {
         numClothFaces += b.clothTopo.numFaces;
-        numHinges += b.clothTopo.numHinges;
+        if (b.kind === 'cloth') {
+          numHinges += b.clothTopo.numHinges;
+        }
         numSurfFaces += b.clothTopo.numFaces;
         numSurfEdges += b.clothTopo.numEdges;
         numGraphEdges += b.clothTopo.graphEdges.length / 2;
@@ -4277,15 +4801,27 @@ export class NedoWorld implements World {
 
     let cfOff = 0, hOff = 0, tOff = 0, sfOff = 0, seOff = 0, geOff = 0;
 
+    const hasAnimatedBodies = this.bodies.some((b) => b.kind === 'animated');
+    const animPrevTargetGpu = hasAnimatedBodies ? new Float32Array(numVerts * 4) : undefined;
+    const animNextTargetGpu = hasAnimatedBodies ? new Float32Array(numVerts * 4) : undefined;
+
     for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
       const b = this.bodies[bIdx];
       const vo = b.vertOffset;
       const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
-      const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
-      const cFric = b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric;
-      const cRadius = b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0;
-      const strainDamp = b.clothMat?.strainDamping ?? b.tetMat?.strainDamping ?? 0;
-      bodyParams[bIdx * 4] = strainDamp;
+      const fric = b.kind === 'animated' ? (b.animFriction ?? 0.5) : (b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6);
+      const cFric = b.kind === 'animated' ? fric : (b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric);
+      const cRadius = b.kind === 'animated' ? (b.animContactRadius ?? 0) : (b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0);
+      if (b.kind === 'animated') {
+        const regMode = b.animRegularization === 'membrane' ? 1.0 : b.animRegularization === 'laplacian' ? 2.0 : 0.0;
+        bodyParams[bIdx * 4] = 0;
+        bodyParams[bIdx * 4 + 1] = 1.0;
+        bodyParams[bIdx * 4 + 2] = b.animMembraneStiffness ?? 800.0;
+        bodyParams[bIdx * 4 + 3] = regMode;
+      } else {
+        const strainDamp = b.clothMat?.strainDamping ?? b.tetMat?.strainDamping ?? 0;
+        bodyParams[bIdx * 4] = strainDamp;
+      }
 
       let surfFlags: Uint8Array | null = null;
       if (b.tetTopo) {
@@ -4339,6 +4875,17 @@ export class NedoWorld implements World {
         vertProps[g4 + 1] = fric;
         vertProps[g4 + 2] = cFric;
         vertProps[g4 + 3] = cRadius;
+
+        if (animPrevTargetGpu && animNextTargetGpu) {
+          const ap = b.animPrevTarget ?? b.positions;
+          const an = b.animNextTarget ?? b.positions;
+          animPrevTargetGpu[g4] = ap[p3];
+          animPrevTargetGpu[g4 + 1] = ap[p3 + 1];
+          animPrevTargetGpu[g4 + 2] = ap[p3 + 2];
+          animNextTargetGpu[g4] = an[p3];
+          animNextTargetGpu[g4 + 1] = an[p3 + 1];
+          animNextTargetGpu[g4 + 2] = an[p3 + 2];
+        }
       }
 
       if (alignTo64) {
@@ -4386,6 +4933,46 @@ export class NedoWorld implements World {
           hingeMat[hOff * 4] = b.clothMat.edgeKe * ct.hingeRestLength[h];
           hingeMat[hOff * 4 + 1] = ct.hingeRestAngle[h];
           hOff++;
+        }
+        for (let e = 0; e < ct.numEdges; e++) {
+          surfEdges[seOff * 2] = ct.edges[e * 2] + vo;
+          surfEdges[seOff * 2 + 1] = ct.edges[e * 2 + 1] + vo;
+          graphEdges[geOff * 2] = ct.edges[e * 2] + vo;
+          graphEdges[geOff * 2 + 1] = ct.edges[e * 2 + 1] + vo;
+          seOff++;
+          geOff++;
+        }
+      } else if (b.kind === 'animated' && b.clothTopo) {
+        const ct = b.clothTopo;
+        const kMem = b.animMembraneStiffness ?? 800.0;
+        const isMem = b.animRegularization === 'membrane' && kMem > 0;
+        const bulk = 3.0 * kMem;
+        const slope = (bulk * (1e-10 - 1.0) - kMem) / 2e-10;
+        for (let f = 0; f < ct.numFaces; f++) {
+          clothFaces[cfOff * 4] = ct.faces[f * 3] + vo;
+          clothFaces[cfOff * 4 + 1] = ct.faces[f * 3 + 1] + vo;
+          clothFaces[cfOff * 4 + 2] = ct.faces[f * 3 + 2] + vo;
+          clothFaces[cfOff * 4 + 3] = bIdx;
+
+          clothDmInv[cfOff * 4] = ct.dmInv[f * 4];
+          clothDmInv[cfOff * 4 + 1] = ct.dmInv[f * 4 + 1];
+          clothDmInv[cfOff * 4 + 2] = ct.dmInv[f * 4 + 2];
+          clothDmInv[cfOff * 4 + 3] = ct.dmInv[f * 4 + 3];
+
+          if (isMem) {
+            clothMat[cfOff * 4] = ct.faceArea[f];
+            clothMat[cfOff * 4 + 1] = kMem;
+            clothMat[cfOff * 4 + 2] = bulk;
+            clothMat[cfOff * 4 + 3] = slope;
+          }
+
+          surfFaces[sfOff * 4] = ct.faces[f * 3] + vo;
+          surfFaces[sfOff * 4 + 1] = ct.faces[f * 3 + 1] + vo;
+          surfFaces[sfOff * 4 + 2] = ct.faces[f * 3 + 2] + vo;
+          surfFaces[sfOff * 4 + 3] = bIdx;
+
+          cfOff++;
+          sfOff++;
         }
         for (let e = 0; e < ct.numEdges; e++) {
           surfEdges[seOff * 2] = ct.edges[e * 2] + vo;
@@ -4530,6 +5117,9 @@ export class NedoWorld implements World {
         vertBodyIds: gpuVertBodyIds,
         edgeEps: this.contact.edgeEps,
         stitches: stitchFilters,
+        hasAnimatedBodies,
+        animPrevTarget: animPrevTargetGpu,
+        animNextTarget: animNextTargetGpu,
       };
       this.gpu.rebuildTopology(
         packed,
@@ -4561,11 +5151,17 @@ export class NedoWorld implements World {
       const disabled = new Uint8Array(numVerts);
       const faceStrainDamping = new Float32Array(numClothFaces);
       const tetStrainDamping = new Float32Array(numTets);
+      const cpuAnimPrevTarget = hasAnimatedBodies ? new Float32Array(numVerts * 3) : undefined;
+      const cpuAnimNextTarget = hasAnimatedBodies ? new Float32Array(numVerts * 3) : undefined;
+      const cpuFaceBodyIdx = hasAnimatedBodies ? new Uint32Array(numClothFaces) : undefined;
+      const cpuBodyParams = new Float32Array(bodyParams);
       let csdOff = 0, tsdOff = 0;
-      for (const b of this.bodies) {
+      for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+        const b = this.bodies[bIdx];
         const sDamp = b.clothMat?.strainDamping ?? b.tetMat?.strainDamping ?? 0;
         if (b.clothTopo) {
-          faceStrainDamping.fill(sDamp, csdOff, csdOff + b.clothTopo.numFaces);
+          faceStrainDamping.fill(b.kind === 'animated' ? 0 : sDamp, csdOff, csdOff + b.clothTopo.numFaces);
+          if (cpuFaceBodyIdx) cpuFaceBodyIdx.fill(bIdx, csdOff, csdOff + b.clothTopo.numFaces);
           csdOff += b.clothTopo.numFaces;
         } else if (b.tetTopo) {
           tetStrainDamping.fill(sDamp, tsdOff, tsdOff + b.tetTopo.numTets);
@@ -4601,13 +5197,24 @@ export class NedoWorld implements World {
           prevVelocities.set(b.velocities, vo * 3);
           cpuPinTargets.set(this.kinematicInterpolation && b.movedPinCount > 0 ? b.prevPinTargets : b.pinTargets, vo * 3);
         }
+        if (cpuAnimPrevTarget && cpuAnimNextTarget) {
+          if (oldCpu?.animPrevTarget && oldCpu?.animNextTarget && prev && prev.hasLiveState) {
+            const old3 = prev.vertOffset * 3;
+            const end3 = old3 + b.vertexCount * 3;
+            cpuAnimPrevTarget.set(oldCpu.animPrevTarget.subarray(old3, end3), vo * 3);
+            cpuAnimNextTarget.set(oldCpu.animNextTarget.subarray(old3, end3), vo * 3);
+          } else {
+            cpuAnimPrevTarget.set(b.animPrevTarget ?? b.positions, vo * 3);
+            cpuAnimNextTarget.set(b.animNextTarget ?? b.positions, vo * 3);
+          }
+        }
         masses.set(b.masses, vo);
         pinned.set(b.pinned, vo);
         externalForces.set(b.extForces, vo * 3);
         const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
-        const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
-        const cFric = b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric;
-        const cRadius = b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0;
+        const fric = b.kind === 'animated' ? (b.animFriction ?? 0.5) : (b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6);
+        const cFric = b.kind === 'animated' ? fric : (b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric);
+        const cRadius = b.kind === 'animated' ? (b.animContactRadius ?? 0) : (b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0);
         const bIdx = this.bodies.indexOf(b);
         const allowSelf = b.selfContact ? 1 : 0;
         const cFilter = packCollisionFilter(b.collisionGroup, b.collisionMask);
@@ -4761,8 +5368,13 @@ export class NedoWorld implements World {
         tetMu,
         tetLam,
         springs: [],
+        surfaceAttachments: [],
         stitches: [],
         colliders: [],
+        animPrevTarget: cpuAnimPrevTarget,
+        animNextTarget: cpuAnimNextTarget,
+        faceBodyIdx: cpuFaceBodyIdx,
+        bodyParams: cpuBodyParams,
         history,
       };
     }
@@ -4773,6 +5385,8 @@ export class NedoWorld implements World {
       b.aabbGpuEpoch = -1;
       b.extForceDirtyMin = Infinity;
       b.extForceDirtyMax = -1;
+      b.animTargetsDirty = false;
+      b.animTargetsSnapPrev = false;
     }
 
     this.topologyDirty = false;
@@ -4782,6 +5396,8 @@ export class NedoWorld implements World {
     this.materialDirty = false;
     this.collidersDirty = true;
     this.constraintsDirty = true;
+    this.surfAttDirty = this.surfaceAttachments.length > 0;
+    this.animTargetsDirty = false;
     this.filtersDirty = false;
     this.groupQuietTime = new Array(numGroups).fill(0);
     this.groupSleeping = new Array(numGroups).fill(false);
@@ -4923,10 +5539,18 @@ export class NedoWorld implements World {
         for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
           const b = this.bodies[bIdx];
           const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
-          const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
-          const cFric = b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric;
-          const cRadius = b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0;
-          bodyParams[bIdx * 4] = b.clothMat?.strainDamping ?? b.tetMat?.strainDamping ?? 0;
+          const fric = b.kind === 'animated' ? (b.animFriction ?? 0.5) : (b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6);
+          const cFric = b.kind === 'animated' ? fric : (b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric);
+          const cRadius = b.kind === 'animated' ? (b.animContactRadius ?? 0) : (b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0);
+          if (b.kind === 'animated') {
+            const regMode = b.animRegularization === 'membrane' ? 1.0 : b.animRegularization === 'laplacian' ? 2.0 : 0.0;
+            bodyParams[bIdx * 4] = 0;
+            bodyParams[bIdx * 4 + 1] = 1.0;
+            bodyParams[bIdx * 4 + 2] = b.animMembraneStiffness ?? 800.0;
+            bodyParams[bIdx * 4 + 3] = regMode;
+          } else {
+            bodyParams[bIdx * 4] = b.clothMat?.strainDamping ?? b.tetMat?.strainDamping ?? 0;
+          }
           for (let i = 0; i < b.vertexCount; i++) {
             const g4 = (b.vertOffset + i) * 4;
             vertProps[g4] = damp; vertProps[g4 + 1] = fric; vertProps[g4 + 2] = cFric; vertProps[g4 + 3] = cRadius;
@@ -4945,6 +5569,8 @@ export class NedoWorld implements World {
               hingeMat[hOff * 4 + 1] = b.clothTopo.hingeRestAngle[h];
               hOff++;
             }
+          } else if (b.kind === 'animated' && b.clothTopo) {
+            cfOff += b.clothTopo.numFaces;
           } else if (b.tetTopo && b.tetMat) {
             const { mu, lam } = computeLameParameters(
               b.tetMat.youngModulus, b.tetMat.poissonRatio, b.tetMat.lameShift ?? true,
@@ -4965,10 +5591,17 @@ export class NedoWorld implements World {
         for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
           const b = this.bodies[bIdx];
           const damp = b.clothMat?.dampingRate ?? b.tetMat?.dampingRate ?? 0;
-          const fric = b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6;
-          const cFric = b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric;
-          const cRadius = b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0;
+          const fric = b.kind === 'animated' ? (b.animFriction ?? 0.5) : (b.clothMat?.friction ?? b.tetMat?.friction ?? 0.6);
+          const cFric = b.kind === 'animated' ? fric : (b.clothMat?.clothFriction ?? b.tetMat?.clothFriction ?? fric);
+          const cRadius = b.kind === 'animated' ? (b.animContactRadius ?? 0) : (b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0);
           const sDamp = b.clothMat?.strainDamping ?? b.tetMat?.strainDamping ?? 0;
+          if (this.cpuState.bodyParams && b.kind === 'animated') {
+            const regMode = b.animRegularization === 'membrane' ? 1.0 : b.animRegularization === 'laplacian' ? 2.0 : 0.0;
+            this.cpuState.bodyParams[bIdx * 4] = 0;
+            this.cpuState.bodyParams[bIdx * 4 + 1] = 1.0;
+            this.cpuState.bodyParams[bIdx * 4 + 2] = b.animMembraneStiffness ?? 800.0;
+            this.cpuState.bodyParams[bIdx * 4 + 3] = regMode;
+          }
           for (let i = 0; i < b.vertexCount; i++) {
             this.cpuState.dampingRates[b.vertOffset + i] = damp;
             this.cpuState.frictionCoefs[b.vertOffset + i] = fric;
@@ -4988,6 +5621,8 @@ export class NedoWorld implements World {
               this.cpuState.hingeWeight[hOff] = b.clothMat.edgeKe * b.clothTopo.hingeRestLength[h];
               hOff++;
             }
+          } else if (b.kind === 'animated' && b.clothTopo) {
+            cfOff += b.clothTopo.numFaces;
           } else if (b.tetTopo && b.tetMat) {
             const { mu, lam } = computeLameParameters(
               b.tetMat.youngModulus, b.tetMat.poissonRatio, b.tetMat.lameShift ?? true,
@@ -5096,24 +5731,23 @@ export class NedoWorld implements World {
         }
         this.gpu.encodeUploadConstraints(encoder, this.springScratch, nSp, this.stitchScratch, nSt);
       } else if (this.cpuState) {
-        this.cpuState.springs = this.springs
-          .filter((s) => s.enabled)
-          .map((s) => {
-            const vo = s.body.vertOffset;
-            return {
-              verts: [
-                vo + s.localVerts[0],
-                vo + s.localVerts[1],
-                vo + s.localVerts[2],
-                vo + s.localVerts[3],
-              ] as [number, number, number, number],
-              weights: [...s.weights] as [number, number, number, number],
-              tx: s.target[0], ty: s.target[1], tz: s.target[2],
-              k: s.stiffness,
-              maxForce: s.maxForce,
-              damping: s.damping,
-            };
-          });
+        this.cpuState.springs = this.springs.map((s) => {
+          const vo = s.body.vertOffset;
+          return {
+            verts: [
+              vo + s.localVerts[0],
+              vo + s.localVerts[1],
+              vo + s.localVerts[2],
+              vo + s.localVerts[3],
+            ] as [number, number, number, number],
+            weights: [...s.weights] as [number, number, number, number],
+            tx: s.target[0], ty: s.target[1], tz: s.target[2],
+            k: s.stiffness,
+            maxForce: s.maxForce,
+            damping: s.damping,
+            enabled: s.enabled,
+          };
+        });
         this.cpuState.stitches = this.stitches
           .filter((s) => s.enabled)
           .map((s) => ({
@@ -5125,6 +5759,92 @@ export class NedoWorld implements World {
           }));
       }
       this.constraintsDirty = false;
+      if (this.surfaceAttachments.length > 0) this.surfAttDirty = true;
+    }
+
+    if (hasDeformable && this.surfAttDirty) {
+      const nAtt = this.surfaceAttachments.length;
+      if (this.gpu && encoder) {
+        if (nAtt > 0) {
+          if (nAtt * 12 > this.surfAttScratch.length) {
+            this.surfAttScratch = new Float32Array(Math.max(nAtt, 64) * 12);
+            this.surfAttScratchU32 = new Uint32Array(this.surfAttScratch.buffer);
+          }
+          const u32 = this.surfAttScratchU32;
+          const f32 = this.surfAttScratch;
+          for (let i = 0; i < nAtt; i++) {
+            const a = this.surfaceAttachments[i];
+            const svo = a.surfaceBody.vertOffset;
+            const slot = this.springs.indexOf(a.spring);
+            const o = i * 12;
+            u32[o] = svo + a.v0;
+            u32[o + 1] = svo + a.v1;
+            u32[o + 2] = svo + a.v2;
+            u32[o + 3] = slot >= 0 ? slot : 0;
+            f32[o + 4] = a.bary[0];
+            f32[o + 5] = a.bary[1];
+            f32[o + 6] = a.bary[2];
+            f32[o + 7] = (a.enabled && slot >= 0 && a.body.enabled && a.surfaceBody.enabled) ? 1.0 : 0.0;
+            f32[o + 8] = a.localOffset[0];
+            f32[o + 9] = a.localOffset[1];
+            f32[o + 10] = a.localOffset[2];
+            f32[o + 11] = 0;
+          }
+          this.gpu.encodeUploadSurfaceAttachments(encoder, f32, nAtt);
+        }
+      } else if (this.cpuState) {
+        this.cpuState.surfaceAttachments = this.surfaceAttachments.map((a) => {
+          const svo = a.surfaceBody.vertOffset;
+          const slot = this.springs.indexOf(a.spring);
+          return {
+            v0: svo + a.v0,
+            v1: svo + a.v1,
+            v2: svo + a.v2,
+            springSlot: slot >= 0 ? slot : 0,
+            w0: a.bary[0],
+            w1: a.bary[1],
+            w2: a.bary[2],
+            offX: a.localOffset[0],
+            offY: a.localOffset[1],
+            offZ: a.localOffset[2],
+            enabled: a.enabled && slot >= 0 && a.body.enabled && a.surfaceBody.enabled,
+          };
+        });
+      }
+      this.surfAttDirty = false;
+    }
+
+    if (hasDeformable && this.animTargetsDirty) {
+      for (let bIdx = 0; bIdx < this.bodies.length; bIdx++) {
+        const b = this.bodies[bIdx];
+        if (b.kind !== 'animated' || !b.animTargetsDirty || !b.hasLiveState) continue;
+        const nextT = b.animNextTarget!;
+        const snap = Boolean(b.animTargetsSnapPrev);
+        if (this.gpu && encoder) {
+          const need = b.vertexCount * 4;
+          if (this.animTargetScratch.length < need) {
+            this.animTargetScratch = new Float32Array(Math.max(need, 256 * 4));
+          }
+          const dst = this.animTargetScratch;
+          for (let i = 0; i < b.vertexCount; i++) {
+            const p3 = i * 3;
+            const d4 = i * 4;
+            dst[d4] = nextT[p3];
+            dst[d4 + 1] = nextT[p3 + 1];
+            dst[d4 + 2] = nextT[p3 + 2];
+            dst[d4 + 3] = 0;
+          }
+          this.gpu.encodeUploadAnimatedTargets(encoder, b.vertOffset, dst, b.vertexCount, snap);
+        } else if (this.cpuState && this.cpuState.animNextTarget && this.cpuState.animPrevTarget) {
+          this.cpuState.animNextTarget.set(nextT, b.vertOffset * 3);
+          if (snap) {
+            this.cpuState.animPrevTarget.set(nextT, b.vertOffset * 3);
+          }
+        }
+        b.animTargetsDirty = false;
+        b.animTargetsSnapPrev = false;
+      }
+      this.animTargetsDirty = false;
     }
 
     if (hasDeformable && this.filtersDirty) {
@@ -5175,6 +5895,24 @@ export class NedoWorld implements World {
 
   private hasMovedSprings(): boolean {
     return this.movedSpringCount > 0;
+  }
+
+  private hasMovedAnimBodies(): boolean {
+    for (let i = 0; i < this.bodies.length; i++) {
+      const b = this.bodies[i];
+      if (b.kind === 'animated' && b.animHasMotion) return true;
+    }
+    return false;
+  }
+
+  private finalizeMovedAnimBodies(): void {
+    for (let i = 0; i < this.bodies.length; i++) {
+      const b = this.bodies[i];
+      if (b.kind === 'animated' && b.animHasMotion) {
+        b.animPrevTarget!.set(b.animNextTarget!);
+        b.animHasMotion = false;
+      }
+    }
   }
 
   private snapshotSpringInterpEndpoints(): void {
@@ -5539,6 +6277,7 @@ export class NedoWorld implements World {
 
     const edgePairs: number[] = [];
     const excludedPairs: number[] = [];
+    const activeMimics: CpuMimicJoint[] = [];
     for (const j of this.joints) {
       if (!j.enabled) continue;
       if (j.parent !== null) {
@@ -5547,6 +6286,15 @@ export class NedoWorld implements World {
         if (!j.collideConnected) {
           excludedPairs.push(j.parent.index, j.child.index);
         }
+      }
+      if (j.mimicLeader && j.mimicLeader.enabled && !j.mimicLeader.disposed) {
+        union(j.child.index, j.mimicLeader.child.index);
+        activeMimics.push({
+          followerJoint: j.index,
+          leaderJoint: j.mimicLeader.index,
+          multiplier: j.mimicMultiplier,
+          offset: j.mimicOffset,
+        });
       }
     }
 
@@ -5730,11 +6478,25 @@ export class NedoWorld implements World {
         attachments[o + 7] = att.damping;
       }
 
+      const M = activeMimics.length;
+      const mimics = M > 0 ? new Float32Array(M * 4) : undefined;
+      if (mimics) {
+        const mmU32 = new Uint32Array(mimics.buffer);
+        for (let m = 0; m < M; m++) {
+          const mm = activeMimics[m];
+          mmU32[m * 4 + 0] = mm.followerJoint;
+          mmU32[m * 4 + 1] = mm.leaderJoint;
+          mimics[m * 4 + 2] = mm.multiplier;
+          mimics[m * 4 + 3] = mm.offset;
+        }
+      }
+
       const packed: PackedRigidWorldData = {
         numBodies: B,
         numObjects,
         numGroups,
         numJoints: J,
+        numMimics: M,
         numShapes: totalShapes,
         numAttachments: A,
         bodyPose,
@@ -5748,6 +6510,7 @@ export class NedoWorld implements World {
         excludedBodyEdges,
         jointMeta,
         jointControl,
+        mimics,
         rigidShapes,
         attachments,
         capturedAnchors,
@@ -5893,6 +6656,7 @@ export class NedoWorld implements World {
       contactDetectionMargin: this.rigidCfg.contactDetectionMargin,
       activeContacts: [],
       joints: cpuJoints,
+      mimics: activeMimics,
       shapes,
       attachments: cpuAtts,
       history: createRigidHistory(B, numGroups, rWeights),
@@ -5991,9 +6755,14 @@ export class NedoWorld implements World {
       this.contact.selfContact &&
       (this.bodies.length > 1 || (this.bodies.length === 1 && this.bodies[0].selfContact));
     let maxBodyContactRadius = this.contact.bodyContactRadius;
+    let hasAnimatedLaplacian = false;
     for (let i = 0; i < this.bodies.length; i++) {
-      const r = this.bodies[i].clothMat?.contactRadius ?? this.bodies[i].tetMat?.contactRadius ?? 0;
+      const b = this.bodies[i];
+      const r = b.kind === 'animated' ? (b.animContactRadius ?? 0) : (b.clothMat?.contactRadius ?? b.tetMat?.contactRadius ?? 0);
       if (r > maxBodyContactRadius) maxBodyContactRadius = r;
+      if (b.kind === 'animated' && b.enabled && b.animRegularization === 'laplacian' && (b.animMembraneStiffness ?? 0) > 0) {
+        hasAnimatedLaplacian = true;
+      }
     }
     let numPlaneColliders = 0;
     let numNonPlaneColliders = 0;
@@ -6028,6 +6797,9 @@ export class NedoWorld implements World {
     u.numNonPlaneColliders = numNonPlaneColliders;
     u.numSprings = this.springs.length;
     u.numStitches = this.stitches.length;
+    u.numSurfaceAttachments = this.surfaceAttachments.length;
+    u.animInterpAlpha = 1.0;
+    u.hasAnimatedLaplacian = hasAnimatedLaplacian;
     u.aabbPad = Math.max(this.contact.queryRadius, maxBodyContactRadius) + 0.05;
     u.sleepingEnabled = this.sleepingCfg.enabled;
     u.sleepSpeedThreshold = this.sleepingCfg.speedThreshold;
@@ -6075,12 +6847,13 @@ export class NedoWorld implements World {
     const movedCols = interpWindow ? interpWindow.movedCols : this.hasMovedColliders();
     const movedPins = interpWindow ? interpWindow.movedPins : this.hasMovedPins();
     const movedSprings = interpWindow ? interpWindow.movedSprings : this.hasMovedSprings();
+    const movedAnim = interpWindow ? interpWindow.movedAnim : this.hasMovedAnimBodies();
     const stepOffset = interpWindow ? interpWindow.stepOffset : 0;
     const totalSteps = interpWindow ? interpWindow.totalSteps : count;
     const isFirstBatch = interpWindow ? interpWindow.isFirstBatch : true;
     const isLastBatch = interpWindow ? interpWindow.isLastBatch : true;
 
-    if (totalSteps > 1 && this.kinematicInterpolation && (movedCols || movedPins || movedSprings)) {
+    if (totalSteps > 1 && this.kinematicInterpolation && (movedCols || movedPins || movedSprings || movedAnim)) {
       if (!interpWindow) {
         if (movedCols) this.snapshotColliderInterpEndpoints();
         if (movedSprings) this.snapshotSpringInterpEndpoints();
@@ -6093,6 +6866,7 @@ export class NedoWorld implements World {
         if (movedCols) this.applyInterpolatedColliders(u, isGlobalFinal);
         if (movedPins) this.applyInterpolatedPins(u, isGlobalFinal);
         if (movedSprings) this.applyInterpolatedSprings(u, isGlobalFinal);
+        stepUniforms.animInterpAlpha = movedAnim ? (isGlobalFinal ? 1.0 : 1.0 / (totalSteps - globalS)) : 1.0;
         this.syncDynamicStateToBackend(encoder);
         this.gpu.encodeSubsteps(
           encoder,
@@ -6109,6 +6883,7 @@ export class NedoWorld implements World {
       if (isLastBatch) {
         if (movedPins) this.finalizeMovedPins();
         if (movedSprings) this.finalizeMovedSprings();
+        if (movedAnim) this.finalizeMovedAnimBodies();
       }
     } else {
       if (this.kinematicInterpolation && movedPins && isFirstBatch) {
@@ -6117,6 +6892,9 @@ export class NedoWorld implements World {
       }
       if (this.kinematicInterpolation && movedSprings && isFirstBatch) {
         this.finalizeMovedSprings();
+      }
+      if (movedAnim && isLastBatch) {
+        this.finalizeMovedAnimBodies();
       }
       this.syncDynamicStateToBackend(encoder);
       if (count > 1 && movedCols && isFirstBatch) {
@@ -6203,7 +6981,8 @@ export class NedoWorld implements World {
       const movedCols = this.hasMovedColliders();
       const movedPins = this.hasMovedPins();
       const movedSprings = this.hasMovedSprings();
-      const useMultiInterp = count > 1 && this.kinematicInterpolation && (movedCols || movedPins || movedSprings);
+      const movedAnim = this.hasMovedAnimBodies();
+      const useMultiInterp = count > 1 && this.kinematicInterpolation && (movedCols || movedPins || movedSprings || movedAnim);
       if (useMultiInterp) {
         if (movedCols) this.snapshotColliderInterpEndpoints();
         if (movedSprings) this.snapshotSpringInterpEndpoints();
@@ -6222,6 +7001,7 @@ export class NedoWorld implements World {
         win.movedCols = movedCols;
         win.movedPins = movedPins;
         win.movedSprings = movedSprings;
+        win.movedAnim = movedAnim;
         win.isFirstBatch = isFirstBatch;
         win.isLastBatch = isLastBatch;
         this.encodeStepInternal(encoder, batch, this._stepExportOpts, win, isLastBatch);
@@ -6284,7 +7064,8 @@ export class NedoWorld implements World {
     const cpuMovedCols = this.hasMovedColliders();
     const cpuMovedPins = this.hasMovedPins();
     const cpuMovedSprings = this.hasMovedSprings();
-    const cpuDoInterp = count > 1 && this.kinematicInterpolation && (cpuMovedCols || cpuMovedPins || cpuMovedSprings);
+    const cpuMovedAnim = this.hasMovedAnimBodies();
+    const cpuDoInterp = count > 1 && this.kinematicInterpolation && (cpuMovedCols || cpuMovedPins || cpuMovedSprings || cpuMovedAnim);
     if (cpuDoInterp) {
       if (cpuMovedCols) this.snapshotColliderInterpEndpoints();
       if (cpuMovedSprings) this.snapshotSpringInterpEndpoints();
@@ -6372,6 +7153,7 @@ export class NedoWorld implements World {
             clothContactRadius: this.contact.clothContactRadius,
             clothContactStiffness: this.contact.clothContactStiffness,
             edgeEps: this.contact.edgeEps,
+            animInterpAlpha: cpuDoInterp && cpuMovedAnim ? (s === count - 1 ? 1.0 : 1.0 / (count - s)) : 1.0,
           },
           rigidBinding,
         );
@@ -6395,6 +7177,7 @@ export class NedoWorld implements World {
       }
       if (cpuDoInterp && cpuMovedPins) this.finalizeMovedPins();
       if (cpuDoInterp && cpuMovedSprings) this.finalizeMovedSprings();
+      if (cpuMovedAnim) this.finalizeMovedAnimBodies();
       // Mirror CPU positions back into body records
       if (this.cpuState) {
         const speeds = this.sleepingCfg.enabled ? new Float32Array(this.bodies.length) : null;
@@ -6623,7 +7406,7 @@ export class NedoWorld implements World {
         const px = st ? st.positions[gv * 3] : b.positions[i * 3];
         const py = st ? st.positions[gv * 3 + 1] : b.positions[i * 3 + 1];
         const pz = st ? st.positions[gv * 3 + 2] : b.positions[i * 3 + 2];
-        const m = b.masses[i];
+        const m = b.kind === 'animated' ? 1.0 : b.masses[i];
         cx += m * px; cy += m * py; cz += m * pz; massSum += m;
         if (px < minX) minX = px; if (py < minY) minY = py; if (pz < minZ) minZ = pz;
         if (px > maxX) maxX = px; if (py > maxY) maxY = py; if (pz > maxZ) maxZ = pz;
@@ -6635,10 +7418,10 @@ export class NedoWorld implements World {
           const spd2 = vix * vix + viy * viy + viz * viz;
           const spd = Math.sqrt(spd2);
           vx += m * vix; vy += m * viy; vz += m * viz;
-          ke += 0.5 * m * spd2;
+          if (b.kind !== 'animated') ke += 0.5 * m * spd2;
           if (spd > maxSpeed) maxSpeed = spd;
 
-          if (st && this.contact.bodyContactStiffness > 0) {
+          if (b.kind !== 'animated' && st && this.contact.bodyContactStiffness > 0) {
             let hit = false;
             for (let cIdx = 0; cIdx < st.colliders.length; cIdx++) {
               const col = st.colliders[cIdx];
@@ -6666,7 +7449,7 @@ export class NedoWorld implements World {
         bodyId: b.id,
         centerOfMass: [cx * invM, cy * invM, cz * invM],
         meanVelocity: [vx * invM, vy * invM, vz * invM],
-        totalMass: massSum,
+        totalMass: b.kind === 'animated' ? 0 : massSum,
         kineticEnergy: ke,
         maxSpeed,
         aabbMin: b.vertexCount > 0 ? [minX, minY, minZ] : [0, 0, 0],
@@ -6835,6 +7618,10 @@ export class NedoWorld implements World {
       ...base,
       activeVtPairs: 0,
       activeEePairs: 0,
+      evaluatedContactVtPairs: 0,
+      evaluatedContactEePairs: 0,
+      evaluatedDatVtPairs: 0,
+      evaluatedDatEePairs: 0,
       vtOverflow: 0,
       eeOverflow: 0,
       vtCapacity: 0,

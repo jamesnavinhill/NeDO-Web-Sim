@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Contour — nedo-web-sim</title>
+    <link rel="stylesheet" href="../shared/hud.css" />
+    <style>
+      :root {
+        --bg: #0d0f13;
+        --ink: #f1ece6;
+        --muted: #9a9ca6;
+        --accent: #e08d72;
+        --accent-ink: #171210;
+        --panel: rgba(15, 17, 22, 0.78);
+        --line: rgba(224, 141, 114, 0.24);
+        --control: rgba(241, 236, 230, 0.05);
+        --track: linear-gradient(90deg, #e08d72, rgba(224, 141, 114, 0.2));
+        --thumb: #f7e6de;
+      }
+      .seg2 {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+      .seg3 {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .seg4 {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 5px;
+      }
+      .seg4 button.act {
+        padding: 7px 4px;
+        font-size: 11px;
+      }
+      .metrics-bar {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+        margin-top: 14px;
+        padding: 9px 10px;
+        border-radius: 9px;
+        border: 1px solid var(--line);
+        background: rgba(224, 141, 114, 0.06);
+      }
+      .metric-cell {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .metric-cell span {
+        font: 500 9px/1 var(--sans);
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+      .metric-cell strong {
+        font: 500 13.5px/1 var(--mono);
+        color: var(--accent);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="veil"></div>
+    <details id="panel" open>
+      <summary>
+        <span class="name">Contour</span>
+        <a class="gallery" href="/">← Gallery</a>
+        <span class="toggle" aria-hidden="true">+</span>
+      </summary>
+      <div class="body">
+        <p id="panel-msg" hidden></p>
+
+        <div class="metrics-bar">
+          <div class="metric-cell">
+            <span>Max Indent</span>
+            <strong id="m-max">0.0 mm</strong>
+          </div>
+          <div class="metric-cell">
+            <span>Mean Yield</span>
+            <strong id="m-mean">0.0 mm</strong>
+          </div>
+        </div>
+
+        <div class="ctl">
+          <div class="row"><span>Character Body</span></div>
+          <div class="seg2">
+            <button id="mode-deform" class="act on" type="button">Deformable</button>
+            <button id="mode-rigid" class="act" type="button">Rigid</button>
+          </div>
+        </div>
+
+        <div class="ctl">
+          <div class="row"><span>Surface View</span></div>
+          <div class="seg2">
+            <button id="view-studio" class="act on" type="button">Studio Skin</button>
+            <button id="view-heat" class="act" type="button">Indent Map</button>
+          </div>
+        </div>
+
+        <div class="ctl">
+          <div class="row">
+            <span>Skin Stiffness</span>
+            <output id="stiff-out">180 N/m</output>
+          </div>
+          <input id="skin-stiff" type="range" min="80" max="1200" step="20" value="180" />
+        </div>
+
+        <div class="ctl">
+          <div class="row">
+            <span>Corset Tension</span>
+            <output id="tension-out">5500 N/m</output>
+          </div>
+          <input id="belt-tension" type="range" min="1000" max="12000" step="250" value="5500" />
+        </div>
+
+        <div class="ctl">
+          <div class="row"><span>Regularization</span></div>
+          <div class="seg3">
+            <button class="act reg-btn on" data-reg="membrane" type="button">Membrane</button>
+            <button class="act reg-btn" data-reg="laplacian" type="button">Laplacian</button>
+            <button class="act reg-btn" data-reg="none" type="button">None</button>
+          </div>
+        </div>
+
+        <div class="ctl">
+          <div class="row"><span>Choreography</span></div>
+          <div class="seg4">
+            <button class="act dance-btn on" data-dance="dance_01" type="button">D1</button>
+            <button class="act dance-btn" data-dance="dance_03" type="button">D2</button>
+            <button class="act dance-btn" data-dance="dance_04" type="button">D3</button>
+            <button class="act dance-btn" data-dance="still" type="button">Still</button>
+          </div>
+        </div>
+
+        <div class="ctl">
+          <div class="row"><span>Camera</span></div>
+          <div class="seg2">
+            <button id="cam-waist" class="act on" type="button">Waist Focus</button>
+            <button id="cam-full" class="act" type="button">Full Figure</button>
+          </div>
+        </div>
+
+        <div class="buttons">
+          <button id="reset" class="act" type="button">Reset</button>
+          <button id="pause" class="act" type="button">Pause</button>
+        </div>
+        <span id="status"></span>
+      </div>
+    </details>
+    <div id="stats">— fps</div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

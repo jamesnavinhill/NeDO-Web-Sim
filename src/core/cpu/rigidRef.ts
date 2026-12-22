@@ -833,11 +833,41 @@ export function evalBodyInertiaForce(
     (comStar[1] - comW[1]) * mass * invDt2,
     (comStar[2] - comW[2]) * mass * invDt2,
   ];
-  const qDelta = quatMul(quatConj(rot), inertiaRot);
-  const rv = quatToRotVec(qDelta);
-  const tauBody = mat3MulVec(inertia, [rv[0] * invDt2, rv[1] * invDt2, rv[2] * invDt2]);
+  const theta = quatToRotVec(relativeRotation(rot, inertiaRot));
+  const angle = Math.hypot(theta[0], theta[1], theta[2]);
+  // Differentiate 0.5 / dt^2 * ||log(R^T R_star)||_I^2 via inverse-transpose of SO(3) left Jacobian.
+  const coeff =
+    angle > 0.1
+      ? (1.0 - (0.5 * angle) / Math.tan(0.5 * angle)) / (angle * angle)
+      : 1.0 / 12.0 + (angle * angle) / 720.0;
+  const iTheta = mat3MulVec(inertia, theta);
+  const turn = cross3(theta, iTheta);
+  const thTurn = cross3(theta, turn);
+  const tauBody: Vec3 = [
+    (iTheta[0] + 0.5 * turn[0] + coeff * thTurn[0]) * invDt2,
+    (iTheta[1] + 0.5 * turn[1] + coeff * thTurn[1]) * invDt2,
+    (iTheta[2] + 0.5 * turn[2] + coeff * thTurn[2]) * invDt2,
+  ];
   const torque = quatRotate(rot, tauBody);
   return { force, torque };
+}
+
+/**
+ * Measure exact world-frame (dx, w) motion between two rigid poses around COM.
+ * Uses `relativeRotation(rot0, rot1)` so pure translations yield exact zero rotation.
+ */
+export function bodyPoseChangeCpu(
+  pos0: Vec3,
+  rot0: Quat,
+  pos1: Vec3,
+  rot1: Quat,
+  com: Vec3,
+): { dx: Vec3; w: Vec3 } {
+  const com0 = transformPoint(pos0, rot0, com);
+  const com1 = transformPoint(pos1, rot1, com);
+  const dx: Vec3 = [com1[0] - com0[0], com1[1] - com0[1], com1[2] - com0[2]];
+  const w = quatRotate(rot0, quatToRotVec(relativeRotation(rot0, rot1)));
+  return { dx, w };
 }
 
 // ── Joint Penalty Force Evaluators (Newton SolverVBD plain penalty + Distance) ─
@@ -1203,6 +1233,13 @@ export interface CpuAttachment {
   damping: number;
 }
 
+export interface CpuMimicJoint {
+  followerJoint: number;
+  leaderJoint: number;
+  multiplier: number;
+  offset: number;
+}
+
 export interface CpuRigidScene {
   numBodies: number;
   numObjects: number;
@@ -1235,6 +1272,7 @@ export interface CpuRigidScene {
   contactDetectionMargin: number;
   activeContacts: CpuRigidContact[];
   joints: CpuJoint[];
+  mimics?: CpuMimicJoint[];
   shapes: CpuRigidShape[];
   attachments: CpuAttachment[];
   history: RigidHistoryState;
@@ -1850,6 +1888,152 @@ export function evalRigidBaseForcesCpu(
   }
 }
 
+/**
+ * Gauss-Seidel kinematic mimic projection enforcing `q_follower = multiplier * q_leader + offset`
+ * for `'prismatic'` and `'revolute'` joints (exact parity with `rigidMimicProject.wgsl`).
+ */
+export function projectJointMimicsCpu(scene: CpuRigidScene): void {
+  const mimics = scene.mimics;
+  if (!mimics || mimics.length === 0) return;
+
+  const getBodyPos = (idx: number): Vec3 =>
+    idx >= 0 ? [scene.bodyPos[idx * 3], scene.bodyPos[idx * 3 + 1], scene.bodyPos[idx * 3 + 2]] : [0, 0, 0];
+  const getBodyRot = (idx: number): Quat =>
+    idx >= 0
+      ? [scene.bodyRot[idx * 4], scene.bodyRot[idx * 4 + 1], scene.bodyRot[idx * 4 + 2], scene.bodyRot[idx * 4 + 3]]
+      : [0, 0, 0, 1];
+  const getBodyRotRest = (idx: number): Quat =>
+    idx >= 0
+      ? [
+          scene.bodyRotRest[idx * 4],
+          scene.bodyRotRest[idx * 4 + 1],
+          scene.bodyRotRest[idx * 4 + 2],
+          scene.bodyRotRest[idx * 4 + 3],
+        ]
+      : [0, 0, 0, 1];
+  const isDyn = (idx: number): boolean => idx >= 0 && !scene.bodyKinematic[idx] && scene.bodyInvMass[idx] > 0;
+
+  const evalPrismatic = (jt: CpuJoint): { q: number; axisW: Vec3 } => {
+    const pPos = getBodyPos(jt.parent);
+    const pRot = getBodyRot(jt.parent);
+    const cPos = getBodyPos(jt.child);
+    const cRot = getBodyRot(jt.child);
+    const xWp = transformMul(pPos, pRot, jt.parentAnchor, jt.parentRot);
+    const xWc = transformMul(cPos, cRot, jt.childAnchor, jt.childRot);
+    const axisW = quatRotate(xWp.rot, jt.axis);
+    return { q: dot3(sub3(xWc.pos, xWp.pos), axisW), axisW };
+  };
+
+  const evalRevolute = (jt: CpuJoint): { q: number; axisW: Vec3 } => {
+    const qWp = quatMul(getBodyRot(jt.parent), jt.parentRot);
+    const qWc = quatMul(getBodyRot(jt.child), jt.childRot);
+    const qWpRest = quatMul(getBodyRotRest(jt.parent), jt.parentRot);
+    const qWcRest = quatMul(getBodyRotRest(jt.child), jt.childRot);
+    const qRel = quatMul(quatConj(qWp), qWc);
+    const qRelRest = quatMul(quatConj(qWpRest), qWcRest);
+    let qAlign = quatMul(qRel, quatConj(qRelRest));
+    if (qAlign[3] < 0) qAlign = [-qAlign[0], -qAlign[1], -qAlign[2], -qAlign[3]];
+    const kappa = quatToRotVec(qAlign);
+    const q = unwrapHingeAngle(dot3(kappa, jt.axis) + jt.restAngle, jt.anglePrev);
+    return { q, axisW: quatRotate(qWp, jt.axis) };
+  };
+
+  for (let m = 0; m < mimics.length; m++) {
+    const mm = mimics[m];
+    const jf = scene.joints[mm.followerJoint];
+    const jl = scene.joints[mm.leaderJoint];
+    if (!jf || !jl || !jf.enabled || !jl.enabled || jf.type !== jl.type) continue;
+
+    let C = 0;
+    let aF: Vec3;
+    let aL: Vec3;
+    if (jf.type === JOINT_TYPE_PRISMATIC) {
+      const rf = evalPrismatic(jf);
+      const rl = evalPrismatic(jl);
+      C = rf.q - (mm.multiplier * rl.q + mm.offset);
+      aF = rf.axisW;
+      aL = rl.axisW;
+    } else if (jf.type === JOINT_TYPE_REVOLUTE) {
+      const rf = evalRevolute(jf);
+      const rl = evalRevolute(jl);
+      C = rf.q - (mm.multiplier * rl.q + mm.offset);
+      aF = rf.axisW;
+      aL = rl.axisW;
+    } else {
+      continue;
+    }
+
+    if (Math.abs(C) <= 1e-12) continue;
+
+    const bIds: number[] = [];
+    const jVecs: Vec3[] = [];
+    const addUnique = (bi: number, v: Vec3) => {
+      if (!isDyn(bi)) return;
+      for (let k = 0; k < bIds.length; k++) {
+        if (bIds[k] === bi) {
+          jVecs[k] = add3(jVecs[k], v);
+          return;
+        }
+      }
+      bIds.push(bi);
+      jVecs.push([v[0], v[1], v[2]]);
+    };
+    addUnique(jf.child, aF);
+    addUnique(jf.parent, [-aF[0], -aF[1], -aF[2]]);
+    addUnique(jl.child, scale3(aL, -mm.multiplier));
+    addUnique(jl.parent, scale3(aL, mm.multiplier));
+    if (bIds.length === 0) continue;
+
+    if (jf.type === JOINT_TYPE_PRISMATIC) {
+      let W = 0;
+      for (let k = 0; k < bIds.length; k++) {
+        W += scene.bodyInvMass[bIds[k]] * dot3(jVecs[k], jVecs[k]);
+      }
+      if (W <= 1e-12) continue;
+      const lam = -C / W;
+      for (let k = 0; k < bIds.length; k++) {
+        const bi = bIds[k];
+        const s = lam * scene.bodyInvMass[bi];
+        scene.bodyPos[bi * 3] += jVecs[k][0] * s;
+        scene.bodyPos[bi * 3 + 1] += jVecs[k][1] * s;
+        scene.bodyPos[bi * 3 + 2] += jVecs[k][2] * s;
+      }
+    } else {
+      const uWorlds: Vec3[] = [];
+      let W = 0;
+      for (let k = 0; k < bIds.length; k++) {
+        const bi = bIds[k];
+        const rot = getBodyRot(bi);
+        const invI = Array.from(scene.bodyInvInertia.subarray(bi * 9, bi * 9 + 9)) as Mat3;
+        const jb = quatRotateInv(rot, jVecs[k]);
+        const uw = quatRotate(rot, mat3MulVec(invI, jb));
+        uWorlds.push(uw);
+        W += dot3(jVecs[k], uw);
+      }
+      if (W <= 1e-12) continue;
+      const lam = -C / W;
+      for (let k = 0; k < bIds.length; k++) {
+        const bi = bIds[k];
+        const dw = scale3(uWorlds[k], lam);
+        const upd = applyRigidBodyUpdate(
+          getBodyPos(bi),
+          getBodyRot(bi),
+          [scene.bodyCom[bi * 3], scene.bodyCom[bi * 3 + 1], scene.bodyCom[bi * 3 + 2]],
+          [0, 0, 0],
+          dw,
+        );
+        scene.bodyPos[bi * 3] = upd.pos[0];
+        scene.bodyPos[bi * 3 + 1] = upd.pos[1];
+        scene.bodyPos[bi * 3 + 2] = upd.pos[2];
+        scene.bodyRot[bi * 4] = upd.rot[0];
+        scene.bodyRot[bi * 4 + 1] = upd.rot[1];
+        scene.bodyRot[bi * 4 + 2] = upd.rot[2];
+        scene.bodyRot[bi * 4 + 3] = upd.rot[3];
+      }
+    }
+  }
+}
+
 export function iterateRigidOptimizerCpu(
   scene: CpuRigidScene,
   weights: ParsedNedoWeights,
@@ -1934,14 +2118,22 @@ export function iterateRigidOptimizerCpu(
     newLogScale,
   );
 
-  // Filter non-finite rows & apply body pose updates
+  const hasMimics = (scene.mimics?.length ?? 0) > 0;
+  const posBefore = hasMimics ? new Float32Array(scene.bodyPos) : null;
+  const rotBefore = hasMimics ? new Float32Array(scene.bodyRot) : null;
+
+  // Filter non-finite rows (including log scale & gradient) & apply body pose updates
   for (let b = 0; b < B; b++) {
     if (scene.bodyKinematic[b]) continue;
-    let finite = true;
-    for (let c = 0; c < 6; c++) {
-      if (!Number.isFinite(proposedWorld[b * 6 + c])) {
+    const g = scene.bodyGroup[b];
+    let finite = Number.isFinite(newLogScale[g * 2]) && Number.isFinite(newLogScale[g * 2 + 1]);
+    for (let c = 0; finite && c < 6; c++) {
+      if (
+        !Number.isFinite(proposedWorld[b * 6 + c]) ||
+        !Number.isFinite(keptDirection[b * 6 + c]) ||
+        !Number.isFinite(scene.gradBodyFrame[b * 6 + c])
+      ) {
         finite = false;
-        break;
       }
     }
     if (!finite) continue;
@@ -1959,6 +2151,57 @@ export function iterateRigidOptimizerCpu(
     scene.bodyRot[b * 4 + 1] = upd.rot[1];
     scene.bodyRot[b * 4 + 2] = upd.rot[2];
     scene.bodyRot[b * 4 + 3] = upd.rot[3];
+  }
+
+  if (hasMimics && posBefore && rotBefore) {
+    const posProposed = new Float32Array(scene.bodyPos);
+    const rotProposed = new Float32Array(scene.bodyRot);
+    projectJointMimicsCpu(scene);
+    for (let b = 0; b < B; b++) {
+      if (scene.bodyKinematic[b]) continue;
+      const unchanged =
+        posProposed[b * 3] === scene.bodyPos[b * 3] &&
+        posProposed[b * 3 + 1] === scene.bodyPos[b * 3 + 1] &&
+        posProposed[b * 3 + 2] === scene.bodyPos[b * 3 + 2] &&
+        rotProposed[b * 4] === scene.bodyRot[b * 4] &&
+        rotProposed[b * 4 + 1] === scene.bodyRot[b * 4 + 1] &&
+        rotProposed[b * 4 + 2] === scene.bodyRot[b * 4 + 2] &&
+        rotProposed[b * 4 + 3] === scene.bodyRot[b * 4 + 3];
+      if (unchanged) continue;
+
+      const g = scene.bodyGroup[b];
+      const sLin = Math.exp(newLogScale[g * 2]);
+      const sAng = Math.exp(newLogScale[g * 2 + 1]);
+      const invLin = sLin > 1e-30 ? 1.0 / sLin : 0.0;
+      const invAng = sAng > 1e-30 ? 1.0 / sAng : 0.0;
+      const { dx, w } = bodyPoseChangeCpu(
+        [posBefore[b * 3], posBefore[b * 3 + 1], posBefore[b * 3 + 2]],
+        [rotBefore[b * 4], rotBefore[b * 4 + 1], rotBefore[b * 4 + 2], rotBefore[b * 4 + 3]],
+        [scene.bodyPos[b * 3], scene.bodyPos[b * 3 + 1], scene.bodyPos[b * 3 + 2]],
+        [scene.bodyRot[b * 4], scene.bodyRot[b * 4 + 1], scene.bodyRot[b * 4 + 2], scene.bodyRot[b * 4 + 3]],
+        [scene.bodyCom[b * 3], scene.bodyCom[b * 3 + 1], scene.bodyCom[b * 3 + 2]],
+      );
+      const qHist: Quat = [
+        scene.history.rotation[b * 4],
+        scene.history.rotation[b * 4 + 1],
+        scene.history.rotation[b * 4 + 2],
+        scene.history.rotation[b * 4 + 3],
+      ];
+      const dirT = scale3(quatRotateInv(qHist, dx), invLin);
+      const dirR = scale3(quatRotateInv(qHist, w), invAng);
+      keptDirection[b * 6 + 0] = dirT[0];
+      keptDirection[b * 6 + 1] = dirT[1];
+      keptDirection[b * 6 + 2] = dirT[2];
+      keptDirection[b * 6 + 3] = dirR[0];
+      keptDirection[b * 6 + 4] = dirR[1];
+      keptDirection[b * 6 + 5] = dirR[2];
+      proposedWorld[b * 6 + 0] = dx[0];
+      proposedWorld[b * 6 + 1] = dx[1];
+      proposedWorld[b * 6 + 2] = dx[2];
+      proposedWorld[b * 6 + 3] = w[0];
+      proposedWorld[b * 6 + 4] = w[1];
+      proposedWorld[b * 6 + 5] = w[2];
+    }
   }
 
   storeRigidHistory(

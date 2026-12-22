@@ -304,6 +304,7 @@ export type PipelineGroupName =
   | 'skinning'
   | 'telemetry'
   | 'analyticSurface'
+  | 'animatedBody'
   | 'rigid';
 
 /**
@@ -484,6 +485,97 @@ export interface SoftBodyDescriptor {
   renderExport?: boolean;
   /** Optional label for diagnostics. */
   label?: string;
+}
+
+/** Regularization mode for deformable animated character bodies (ported from `zhojyu/nedo`). */
+export type AnimatedBodyRegularization = 'membrane' | 'laplacian' | 'none';
+
+/**
+ * Descriptor for a deformable animated character surface that yields locally under garment contact
+ * while tracking live kinematic/skinned target vertex positions (`zhojyu/nedo` commit `14a7664`).
+ */
+export interface AnimatedBodyDescriptor {
+  /** Initial / rest target vertex positions `[x0, y0, z0, ...]` in meters. */
+  positions: Float32Array;
+  /** Surface triangle indices `[i0, j0, k0, ...]`. */
+  triangles: Uint32Array | Uint16Array;
+  /**
+   * Spring stiffness pulling surface vertices back toward the live animation target in N/m
+   * (`E = 0.5 * targetStiffness * ||x - x_target||²`). Lower values yield more under clothing.
+   * Default: `100.0`.
+   */
+  targetStiffness?: number;
+  /**
+   * Optional per-vertex multiplier for `targetStiffness` (length = `vertexCount`, values >= 0).
+   * Use to make soft anatomical regions (waist, torso, thighs) more compliant while keeping
+   * bony regions (head, hands, feet) firmer.
+   */
+  vertexStiffnessScale?: Float32Array;
+  /**
+   * Surface smoothness regularization mode:
+   * - `'membrane'` (default): dynamic rest-shape 2D membrane energy recomputed from live target pose each substep.
+   * - `'laplacian'`: edge-difference smoothing `0.5 * k * ||(x_i - t_i) - (x_j - t_j)||²`.
+   * - `'none'`: pure per-vertex target spring.
+   */
+  regularization?: AnimatedBodyRegularization;
+  /** Regularization stiffness in N/m (membrane shear stiffness for `'membrane'`, edge stiffness for `'laplacian'`). Default: `800.0`. */
+  membraneStiffness?: number;
+  /** Coulomb friction coefficient against garments / soft bodies (>= 0). Default: `0.5`. */
+  friction?: number;
+  /** Optional per-body contact barrier radius in meters (0 or omitted uses world `bodyContactRadius`). */
+  contactRadius?: number;
+  /** Optional pinned vertex indices (fixed at their current positions/targets). */
+  pinnedVertices?: Uint32Array | number[];
+  /** Optional explicit solver group ID. Omit to allocate a dedicated solver group for this animated body. */
+  solverGroup?: number;
+  /** Enable intra-body self-contact on the animated surface (inter-body cloth↔body contact is always active). Default: `false`. */
+  selfContact?: boolean;
+  /** 16-bit collision group bitmask (`0..0xffff`). Default: `0xffff`. */
+  collisionGroup?: number;
+  /** 16-bit collision filter mask (`0..0xffff`). Default: `0xffff`. */
+  collisionMask?: number;
+  /** Whether this body starts enabled. Default: `true`. */
+  enabled?: boolean;
+  /** Whether to export packed float32x3 positions and smooth normals each step. Default: `true`. */
+  renderExport?: boolean;
+  /** Optional label for diagnostics. */
+  label?: string;
+}
+
+/** Descriptor for anchoring a garment/deformable vertex to a live deforming triangle on another surface body. */
+export interface SurfaceAttachmentDescriptor {
+  /** Garment or deformable body being anchored. */
+  body: DeformableBody;
+  /** Integer vertex index on `body` in `[0, body.vertexCount)`. */
+  vertexIndex: number;
+  /** Host surface body (typically an `AnimatedBody`, or any cloth/soft body with surface triangles). */
+  surfaceBody: DeformableBody;
+  /** Surface triangle index on `surfaceBody`. */
+  triangleIndex: number;
+  /** Barycentric weights `[w0, w1, w2]` on the host triangle. */
+  barycentric: Vec3Tuple;
+  /** Local offset `[tangent, bitangent, normal]` in meters in the host triangle's live orthonormal frame. Default: `[0, 0, 0]`. */
+  localOffset?: Vec3Tuple;
+  /** Attachment spring stiffness in N/m. Default: `1000`. */
+  stiffness?: number;
+  /** Optional maximum force magnitude in Newtons (0 = uncapped). Default: `0`. */
+  maxForce?: number;
+  /** Optional velocity damping in N·s/m. Default: `0`. */
+  damping?: number;
+  /** Whether this attachment starts enabled. Default: `true`. */
+  enabled?: boolean;
+}
+
+/** Runtime handle for a live surface-triangle barycentric + local-frame attachment. */
+export interface SurfaceAttachmentHandle {
+  readonly id: number;
+  readonly body: DeformableBody;
+  readonly surfaceBody: DeformableBody;
+  readonly isDisposed: boolean;
+  setStiffness(stiffness: number): void;
+  setLocalOffset(offset: Vec3Tuple): void;
+  setEnabled(enabled: boolean): void;
+  dispose(): void;
 }
 
 export type ColliderDescriptor =
@@ -706,6 +798,20 @@ export interface RigidBodyDescriptor {
 export type JointTypeName = 'fixed' | 'ball' | 'revolute' | 'prismatic' | 'distance';
 
 /**
+ * Kinematic mimic coupling constraining a follower joint's scalar coordinate `q_follower`
+ * to `multiplier * q_leader + offset` after each rigid optimizer iteration.
+ * Supported on `'revolute'` and `'prismatic'` joints (leader and follower must share the same type).
+ */
+export interface JointMimicDescriptor {
+  /** Leader joint handle whose coordinate drives this follower joint. */
+  joint: JointHandle;
+  /** Coordinate ratio `multiplier` in `q_follower = multiplier * q_leader + offset`. Default: `1`. */
+  multiplier?: number;
+  /** Coordinate offset `offset` (rad for revolute, m for prismatic). Default: `0`. */
+  offset?: number;
+}
+
+/**
  * Descriptor for a plain-penalty articulation joint between `parent` (or `null` for world frame) and `child`.
  * Matches Newton `SolverNeDO` joint conventions (SI units).
  */
@@ -749,6 +855,8 @@ export interface JointDescriptor {
   driveStiffness?: number;
   /** PD drive velocity damping (`target_kd`, N·m·s/rad or N·s/m). Default: 0. */
   driveDamping?: number;
+  /** Optional mimic coupling (`q_this = multiplier * q_leader + offset`) for `'revolute'` or `'prismatic'` joints. */
+  mimic?: JointMimicDescriptor;
   /** Whether the two bodies connected by this joint can generate rigid–rigid contacts with each other. Default: false. */
   collideConnected?: boolean;
   /** Whether the joint starts enabled. Default: true. */
@@ -964,7 +1072,7 @@ export interface BodyReadbackStream {
 
 export interface DeformableBody {
   readonly id: number;
-  readonly kind: 'cloth' | 'softbody';
+  readonly kind: 'cloth' | 'softbody' | 'animated';
   readonly label?: string;
   readonly vertexCount: number;
   readonly solverGroup: number;
@@ -1054,6 +1162,42 @@ export interface SoftBody extends DeformableBody {
   setMaterial(patch: Partial<SoftBodyMaterial>): void;
 }
 
+/** Live skin-indentation summary comparing deformed animated body vertices against their current animation target pose. */
+export interface AnimatedBodyMetrics {
+  /** Maximum Euclidean indentation / deviation `max_i ||x_i - x_target,i||` in meters. */
+  readonly maxDeviationM: number;
+  /** Mean Euclidean deviation across all vertices in meters. */
+  readonly meanDeviationM: number;
+  /** Number of vertices deviating from their animation target by more than 0.1 mm (`1e-4` m). */
+  readonly indentedVertexCount: number;
+}
+
+/** Runtime handle for a deformable animated character surface co-simulated with garments. */
+export interface AnimatedBody extends DeformableBody {
+  readonly kind: 'animated';
+  readonly triangleCount: number;
+  readonly targetStiffness: number;
+  readonly membraneStiffness: number;
+  readonly regularization: AnimatedBodyRegularization;
+  readonly friction: number;
+
+  /**
+   * Uploads the next animation frame's skinned vertex positions (`length === vertexCount * 3`, meters).
+   * Participates in `WorldOptions.kinematicInterpolation` across substeps unless `{ teleport: true }` is passed.
+   */
+  setTargetPositions(positions: Float32Array, options?: KinematicTransformOptions): void;
+  /** Updates base target spring stiffness in N/m live without topology rebuild. */
+  setTargetStiffness(stiffness: number): void;
+  /** Updates membrane / Laplacian regularization stiffness in N/m live without topology rebuild. */
+  setMembraneStiffness(stiffness: number): void;
+  /** Switches regularization mode (`'membrane' | 'laplacian' | 'none'`) live without topology rebuild. */
+  setRegularization(mode: AnimatedBodyRegularization): void;
+  /** Updates surface friction coefficient against garments live without topology rebuild. */
+  setFriction(friction: number): void;
+  /** Async readback of current skin indentation metrics relative to the latest animation target pose. */
+  readDeformationMetrics(): Promise<AnimatedBodyMetrics>;
+}
+
 export interface BodyTelemetry {
   readonly bodyId: number;
   readonly centerOfMass: [number, number, number];
@@ -1100,6 +1244,14 @@ export interface WorldStats {
 export interface WorldDiagnostics extends WorldStats {
   readonly activeVtPairs: number;
   readonly activeEePairs: number;
+  /** Distance-bucket-pruned VT pairs evaluated on the last contact gradient pass (`<= activeVtPairs`). */
+  readonly evaluatedContactVtPairs: number;
+  /** Distance-bucket-pruned EE pairs evaluated on the last contact gradient pass (`<= activeEePairs`). */
+  readonly evaluatedContactEePairs: number;
+  /** Distance-bucket-pruned VT pairs evaluated on the last DAT pass (`<= activeVtPairs`). */
+  readonly evaluatedDatVtPairs: number;
+  /** Distance-bucket-pruned EE pairs evaluated on the last DAT pass (`<= activeEePairs`). */
+  readonly evaluatedDatEePairs: number;
   readonly vtOverflow: number;
   readonly eeOverflow: number;
   readonly vtCapacity: number;
@@ -1163,6 +1315,10 @@ export interface World {
   addCloth(desc: ClothDescriptor): ClothBody;
   /** Adds a tetrahedral soft body (up to 4,096 deformable bodies per World instance). */
   addSoftBody(desc: SoftBodyDescriptor): SoftBody;
+  /** Adds a deformable animated character body that yields under garment contact while tracking animation targets. */
+  addAnimatedBody(desc: AnimatedBodyDescriptor): AnimatedBody;
+  /** Anchors a garment vertex to a live deforming triangle on another surface body (e.g. an `AnimatedBody`). */
+  addSurfaceAttachment(desc: SurfaceAttachmentDescriptor): SurfaceAttachmentHandle;
   addRigidBody(desc: RigidBodyDescriptor): RigidBody;
   addJoint(desc: JointDescriptor): JointHandle;
   addAttachment(desc: AttachmentDescriptor): AttachmentHandle;

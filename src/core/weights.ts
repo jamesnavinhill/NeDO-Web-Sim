@@ -383,9 +383,16 @@ export function parseNedoWeights(input: ArrayBuffer | Uint8Array): ParsedNedoWei
         throw new WeightsFormatError(`Invalid NeDORigid scaleCarryRatio=${scaleCarryRatio}.`);
       }
     } else if (modelKind === 'deformable-local') {
-      if (width !== 96 || inputSize !== 9 || vectorSize !== 3 || scaleSize !== 1 || historyWindow !== 1) {
+      const vecIn = 3 + 6 * historyWindow;
+      if (
+        width !== 96 ||
+        historyWindow < 1 ||
+        (inputSize !== vecIn && inputSize !== vecIn + 1) ||
+        vectorSize !== 3 ||
+        scaleSize !== 1
+      ) {
         throw new WeightsFormatError(
-          `Unsupported NeDODeformable local architecture: input=${inputSize}, width=${width}, vec=${vectorSize}, scale=${scaleSize}.`,
+          `Unsupported NeDODeformable local architecture: input=${inputSize}, width=${width}, vec=${vectorSize}, scale=${scaleSize}, historyWindow=${historyWindow}.`,
         );
       }
     } else {

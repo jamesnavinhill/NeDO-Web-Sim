@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { loadDefaultWeights } from '../../src/weights/index.ts';
+import { loadWeights20261205 } from '../../src/weights/index.ts';
 import { buildMeshGraphCSR } from '../../src/core/mesh/topology.ts';
 import { createInitialHistory, nedoForwardRef } from '../../src/core/cpu/nnRef.ts';
 
@@ -49,7 +49,7 @@ describe('NeDO GNN parity against upstream PyTorch LearnedOptimizer', () => {
 
   for (const tc of fixture.cases) {
     it(`matches PyTorch intermediates & outputs (< 1e-5) for ${tc.name}`, async () => {
-      const weights = await loadDefaultWeights('fp32');
+      const weights = await loadWeights20261205('fp32');
       const edgeArr = new Uint32Array(tc.undirected_edges.length * 2);
       for (let e = 0; e < tc.undirected_edges.length; e++) {
         edgeArr[e * 2] = tc.undirected_edges[e][0];
@@ -103,7 +103,7 @@ describe('NeDO GNN parity against upstream PyTorch LearnedOptimizer', () => {
   }
 
   it('produces identical outputs per group in multi-group mode compared to independent runs', async () => {
-    const weights = await loadDefaultWeights('fp32');
+    const weights = await loadWeights20261205('fp32');
     const c0 = fixture.cases[0];
     const c1 = fixture.cases[1];
     const n0 = c0.num_vertices;

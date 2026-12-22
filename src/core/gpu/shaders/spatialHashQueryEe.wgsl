@@ -7,6 +7,22 @@ fn is_2x2x2(cLo: vec3<i32>, cHi: vec3<i32>) -> bool {
   return d.x >= 0 && d.y >= 0 && d.z >= 0 && d.x <= 1 && d.y <= 1 && d.z <= 1;
 }
 
+var<private> BUCKET_FRACS: array<f32, 16> = array<f32, 16>(
+  0.00, 0.10, 0.15, 0.20, 0.25, 0.30, 0.36, 0.42,
+  0.48, 0.54, 0.60, 0.66, 0.72, 0.78, 0.85, 0.92,
+);
+
+fn dist_bucket(d2: f32, queryRadius: f32) -> u32 {
+  let d = sqrt(max(d2, 0.0));
+  let rScale = queryRadius * 1.002;
+  var b = 0u;
+  if (d >= BUCKET_FRACS[b + 8u] * rScale + 2e-5) { b = b + 8u; }
+  if (d >= BUCKET_FRACS[b + 4u] * rScale + 2e-5) { b = b + 4u; }
+  if (d >= BUCKET_FRACS[b + 2u] * rScale + 2e-5) { b = b + 2u; }
+  if (d >= BUCKET_FRACS[b + 1u] * rScale + 2e-5) { b = b + 1u; }
+  return b;
+}
+
 fn filters_match(fA: u32, fB: u32) -> bool {
   return (((fA & 0xffffu) & (fB >> 16u)) != 0u) && (((fB & 0xffffu) & (fA >> 16u)) != 0u);
 }
@@ -140,11 +156,16 @@ fn test_ee_pair(
 
   let u = vu.xyz;
   let v = candPin[eb.y].xyz;
-  if (!(segment_dist_sq(p, q, u, v, params.edgeEps, rSq) < rSq)) { return; }
+  let d2 = segment_dist_sq(p, q, u, v, params.edgeEps, rSq);
+  if (!(d2 < rSq)) { return; }
 
   let slot = atomicAdd(&counters[1], 1u);
   if (slot < params.eeCap) {
-    eePairs[slot] = vec2<u32>(min(e0, e1), max(e0, e1));
+    let bucket = dist_bucket(d2, params.queryRadius);
+    let eLo = min(e0, e1);
+    let eHi = max(e0, e1);
+    eePairs[slot] = vec2<u32>(eLo, (eHi & 0x0fffffffu) | (bucket << 28u));
+    atomicAdd(&counters[20u + bucket], 1u);
   } else {
     atomicAdd(&counters[3], 1u);
   }

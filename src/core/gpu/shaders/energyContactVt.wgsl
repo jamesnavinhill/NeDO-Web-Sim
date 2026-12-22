@@ -10,8 +10,8 @@ struct ContactEvalParams {
   edgeEps: f32,
   vtCap: u32,
   eeCap: u32,
-  _pad0: u32,
-  _pad1: u32,
+  bodyRadius: f32,
+  bodyStiffness: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: ContactEvalParams;
@@ -113,9 +113,9 @@ fn friction_grad(rel: vec3<f32>, n: vec3<f32>, muLoad: f32, eps: f32) -> vec3<f3
 
 @compute @workgroup_size(64)
 fn cloth_vt_gradient(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let count = min(counters[0], params.vtCap);
+  let count = min(counters[70], params.vtCap);
   let pairIdx = gid.x;
-  if (pairIdx >= count || params.stiffness <= 0.0) { return; }
+  if (pairIdx >= count || (params.stiffness <= 0.0 && params.bodyStiffness <= 0.0)) { return; }
 
   let pair = vtPairs[pairIdx];
   let vId = pair.x;
@@ -130,11 +130,17 @@ fn cloth_vt_gradient(@builtin(global_invocation_id) gid: vec3<u32>) {
   let b = candPin[t1].xyz;
   let c = candPin[t2].xyz;
 
+  let isCross = (posMass[vId].w < 0.0) || (posMass[t0].w < 0.0);
+  let k = select(params.stiffness, params.bodyStiffness, isCross);
+  if (k <= 0.0) { return; }
+  var r = select(params.radius, params.bodyRadius, isCross);
+  let rCustom = max(vertProps[vId].w, vertProps[t0].w);
+  if (isCross && rCustom > 0.0) { r = max(r, rCustom); }
+
   // Quick AABB reject
   let lo = min(a, min(b, c));
   let hi = max(a, max(b, c));
   let gapV = max(max(lo - p, p - hi), vec3<f32>(0.0));
-  let r = params.radius;
   if (dot(gapV, gapV) >= r * r) { return; }
 
   let cl = triangle_closest_point(a, b, c, p);
@@ -144,7 +150,7 @@ fn cloth_vt_gradient(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let normal = sep / dist;
   let pen = r - dist;
-  let load = params.stiffness * (pen / r) * pen;
+  let load = k * (pen / r) * pen;
 
   let w = vec4<f32>(1.0, -cl.bary.x, -cl.bary.y, -cl.bary.z);
   let rel = w.x * (p - posMass[vId].xyz)

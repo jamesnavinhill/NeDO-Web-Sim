@@ -30,6 +30,9 @@ import prefixSumWgsl from './shaders/prefixSum.wgsl?raw';
 import spatialHashBuildWgsl from './shaders/spatialHashBuild.wgsl?raw';
 import spatialHashQueryVtWgsl from './shaders/spatialHashQueryVt.wgsl?raw';
 import spatialHashQueryEeWgsl from './shaders/spatialHashQueryEe.wgsl?raw';
+import hashBucketCompactWgsl from './shaders/hashBucketCompact.wgsl?raw';
+import driftCutoffWgsl from './shaders/driftCutoff.wgsl?raw';
+import driftCutoffFinalizeWgsl from './shaders/driftCutoffFinalize.wgsl?raw';
 import datInitWgsl from './shaders/datInit.wgsl?raw';
 import datTruncateTetWgsl from './shaders/datTruncateTet.wgsl?raw';
 import datTruncateVtWgsl from './shaders/datTruncateVt.wgsl?raw';
@@ -50,6 +53,10 @@ import analyticSurfaceCullWgsl from './shaders/analyticSurfaceCull.wgsl?raw';
 import energyAnalyticSurfaceWgsl from './shaders/energyAnalyticSurface.wgsl?raw';
 import datAnalyticSurfaceWgsl from './shaders/datAnalyticSurface.wgsl?raw';
 import bodyTelemetryWgsl from './shaders/bodyTelemetry.wgsl?raw';
+import animBodyPredictWgsl from './shaders/animBodyPredict.wgsl?raw';
+import animBodyRestShapeWgsl from './shaders/animBodyRestShape.wgsl?raw';
+import animBodyLaplacianWgsl from './shaders/animBodyLaplacian.wgsl?raw';
+import surfaceAttachmentsWgsl from './shaders/surfaceAttachments.wgsl?raw';
 import rigidPredictWgsl from './shaders/rigidPredict.wgsl?raw';
 import rigidJointAnglesWgsl from './shaders/rigidJointAngles.wgsl?raw';
 import rigidForcesWgsl from './shaders/rigidForces.wgsl?raw';
@@ -79,6 +86,8 @@ import rigidNnScaleF16Wgsl from './shaders/rigidNnScaleF16.wgsl?raw';
 import rigidApplyWgsl from './shaders/rigidApply.wgsl?raw';
 import rigidCommitWgsl from './shaders/rigidCommit.wgsl?raw';
 import rigidApplyCommitSingleWgWgsl from './shaders/rigidApplyCommitSingleWg.wgsl?raw';
+import rigidMimicProjectWgsl from './shaders/rigidMimicProject.wgsl?raw';
+import rigidMimicMeasureWgsl from './shaders/rigidMimicMeasure.wgsl?raw';
 import rigidFinalizeWgsl from './shaders/rigidFinalize.wgsl?raw';
 
 export type PipelineGroupName =
@@ -89,6 +98,7 @@ export type PipelineGroupName =
   | 'skinning'
   | 'telemetry'
   | 'analyticSurface'
+  | 'animatedBody'
   | 'rigid';
 
 export interface CorePipelines {
@@ -154,6 +164,9 @@ export interface SelfContactPipelines {
   bglIndirectCtrl: GPUBindGroupLayout;
   bglCondUtils: GPUBindGroupLayout;
   bglDatPinSweep: GPUBindGroupLayout;
+  bglBucketCompact: GPUBindGroupLayout;
+  bglDriftReduce: GPUBindGroupLayout;
+  bglDriftFinalize: GPUBindGroupLayout;
   pScanSingle2048: GPUComputePipeline;
   pScanBlocks: GPUComputePipeline;
   pScanBlockSums: GPUComputePipeline;
@@ -174,6 +187,14 @@ export interface SelfContactPipelines {
   pIndirectFinalizePairs: GPUComputePipeline;
   pCondZeroU32: GPUComputePipeline;
   pCondCopyVec4: GPUComputePipeline;
+  pBucketScatterVt: GPUComputePipeline;
+  pBucketScatterEe: GPUComputePipeline;
+  pDriftResetContact: GPUComputePipeline;
+  pDriftReduceContact: GPUComputePipeline;
+  pDriftFinalizeContact: GPUComputePipeline;
+  pDriftResetDat: GPUComputePipeline;
+  pDriftReduceDat: GPUComputePipeline;
+  pDriftFinalizeDat: GPUComputePipeline;
 }
 
 export interface TriMeshPipelines {
@@ -192,8 +213,16 @@ export interface TelemetryPipelines {
   pBodyTelemetry: GPUComputePipeline;
 }
 
+export interface AnimatedBodyPipelines {
+  pAnimBodyPredict: GPUComputePipeline;
+  pAnimBodyRestShape: GPUComputePipeline;
+  pAnimBodyLaplacian: GPUComputePipeline;
+  pSurfaceAttachments: GPUComputePipeline;
+}
+
 export interface RigidPipelines {
   bglBroadphase: GPUBindGroupLayout;
+  bglMimicMeasure: GPUBindGroupLayout;
   pPredict: GPUComputePipeline;
   pJointAngles: GPUComputePipeline;
   pInertiaForce: GPUComputePipeline;
@@ -224,6 +253,10 @@ export interface RigidPipelines {
   pApplyCheck: GPUComputePipeline;
   pCommitHistory: GPUComputePipeline;
   pApplyCommitSingleWg: GPUComputePipeline;
+  pProjectMimics: GPUComputePipeline;
+  pMimicSnapshotBefore: GPUComputePipeline;
+  pMimicSnapshotProposed: GPUComputePipeline;
+  pMimicMeasureApplied: GPUComputePipeline;
   pFinalize: GPUComputePipeline;
 }
 
@@ -246,6 +279,8 @@ interface DeviceCacheEntry {
   telemetryPromise?: Promise<TelemetryPipelines>;
   analyticSurface?: AnalyticSurfacePipelines;
   analyticSurfacePromise?: Promise<AnalyticSurfacePipelines>;
+  animatedBody?: AnimatedBodyPipelines;
+  animatedBodyPromise?: Promise<AnimatedBodyPipelines>;
   rigidFp32?: RigidPipelines;
   rigidFp32Promise?: Promise<RigidPipelines>;
   rigidF16?: RigidPipelines;
@@ -630,12 +665,24 @@ export function getSelfContactPipelinesSync(device: GPUDevice): SelfContactPipel
   const pinSweepLayout = mkBgl(device, 'bgl-datPinSweep', [
     'uniform', 'read-only-storage', 'storage', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage', 'storage',
   ]);
+  const compactLayout = mkBgl(device, 'bgl-bucketCompact', [
+    'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage',
+  ]);
+  const driftReduceLayout = mkBgl(device, 'bgl-driftReduce', [
+    'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage',
+  ]);
+  const driftFinalizeLayout = mkBgl(device, 'bgl-driftFinalize', [
+    'uniform', 'storage', 'storage',
+  ]);
   const built: SelfContactPipelines = {
     bglPrefixSum: scanLayout.bgl,
     bglHashBuild: hashLayout.bgl,
     bglIndirectCtrl: indLayout.bgl,
     bglCondUtils: utilLayout.bgl,
     bglDatPinSweep: pinSweepLayout.bgl,
+    bglBucketCompact: compactLayout.bgl,
+    bglDriftReduce: driftReduceLayout.bgl,
+    bglDriftFinalize: driftFinalizeLayout.bgl,
     pScanSingle2048: mkSync(device, entry, 'prefixSum', prefixSumWgsl, 'scan_single_2048', scanLayout.pl),
     pScanBlocks: mkSync(device, entry, 'prefixSum', prefixSumWgsl, 'scan_blocks', scanLayout.pl),
     pScanBlockSums: mkSync(device, entry, 'prefixSum', prefixSumWgsl, 'scan_block_sums', scanLayout.pl),
@@ -656,6 +703,14 @@ export function getSelfContactPipelinesSync(device: GPUDevice): SelfContactPipel
     pIndirectFinalizePairs: mkSync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'finalize_pair_indirect', indLayout.pl),
     pCondZeroU32: mkSync(device, entry, 'condUtils', condUtilsWgsl, 'cond_zero_u32', utilLayout.pl),
     pCondCopyVec4: mkSync(device, entry, 'condUtils', condUtilsWgsl, 'cond_copy_vec4', utilLayout.pl),
+    pBucketScatterVt: mkSync(device, entry, 'hashBucketCompact', hashBucketCompactWgsl, 'bucket_scatter_vt', compactLayout.pl),
+    pBucketScatterEe: mkSync(device, entry, 'hashBucketCompact', hashBucketCompactWgsl, 'bucket_scatter_ee', compactLayout.pl),
+    pDriftResetContact: mkSync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reset_drift_contact', driftReduceLayout.pl),
+    pDriftReduceContact: mkSync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reduce_drift_contact', driftReduceLayout.pl),
+    pDriftFinalizeContact: mkSync(device, entry, 'driftCutoffFinalize', driftCutoffFinalizeWgsl, 'finalize_contact_cutoff', driftFinalizeLayout.pl),
+    pDriftResetDat: mkSync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reset_drift_disp_dat', driftReduceLayout.pl),
+    pDriftReduceDat: mkSync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reduce_drift_disp_dat', driftReduceLayout.pl),
+    pDriftFinalizeDat: mkSync(device, entry, 'driftCutoffFinalize', driftCutoffFinalizeWgsl, 'finalize_dat_cutoff', driftFinalizeLayout.pl),
   };
   entry.selfContact = built;
   return built;
@@ -679,6 +734,15 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
     const pinSweepLayout = mkBgl(device, 'bgl-datPinSweep', [
       'uniform', 'read-only-storage', 'storage', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage', 'storage',
     ]);
+    const compactLayout = mkBgl(device, 'bgl-bucketCompact', [
+      'uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage',
+    ]);
+    const driftReduceLayout = mkBgl(device, 'bgl-driftReduce', [
+      'uniform', 'read-only-storage', 'read-only-storage', 'read-only-storage', 'storage',
+    ]);
+    const driftFinalizeLayout = mkBgl(device, 'bgl-driftFinalize', [
+      'uniform', 'storage', 'storage',
+    ]);
     const [
       pScanSingle2048,
       pScanBlocks,
@@ -700,6 +764,14 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       pIndirectFinalizePairs,
       pCondZeroU32,
       pCondCopyVec4,
+      pBucketScatterVt,
+      pBucketScatterEe,
+      pDriftResetContact,
+      pDriftReduceContact,
+      pDriftFinalizeContact,
+      pDriftResetDat,
+      pDriftReduceDat,
+      pDriftFinalizeDat,
     ] = await Promise.all([
       mkAsync(device, entry, 'prefixSum', prefixSumWgsl, 'scan_single_2048', scanLayout.pl),
       mkAsync(device, entry, 'prefixSum', prefixSumWgsl, 'scan_blocks', scanLayout.pl),
@@ -721,6 +793,14 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       mkAsync(device, entry, 'indirectCtrl', indirectCtrlWgsl, 'finalize_pair_indirect', indLayout.pl),
       mkAsync(device, entry, 'condUtils', condUtilsWgsl, 'cond_zero_u32', utilLayout.pl),
       mkAsync(device, entry, 'condUtils', condUtilsWgsl, 'cond_copy_vec4', utilLayout.pl),
+      mkAsync(device, entry, 'hashBucketCompact', hashBucketCompactWgsl, 'bucket_scatter_vt', compactLayout.pl),
+      mkAsync(device, entry, 'hashBucketCompact', hashBucketCompactWgsl, 'bucket_scatter_ee', compactLayout.pl),
+      mkAsync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reset_drift_contact', driftReduceLayout.pl),
+      mkAsync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reduce_drift_contact', driftReduceLayout.pl),
+      mkAsync(device, entry, 'driftCutoffFinalize', driftCutoffFinalizeWgsl, 'finalize_contact_cutoff', driftFinalizeLayout.pl),
+      mkAsync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reset_drift_disp_dat', driftReduceLayout.pl),
+      mkAsync(device, entry, 'driftCutoff', driftCutoffWgsl, 'reduce_drift_disp_dat', driftReduceLayout.pl),
+      mkAsync(device, entry, 'driftCutoffFinalize', driftCutoffFinalizeWgsl, 'finalize_dat_cutoff', driftFinalizeLayout.pl),
     ]);
     entry.selfContact = {
       bglPrefixSum: scanLayout.bgl,
@@ -728,6 +808,9 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       bglIndirectCtrl: indLayout.bgl,
       bglCondUtils: utilLayout.bgl,
       bglDatPinSweep: pinSweepLayout.bgl,
+      bglBucketCompact: compactLayout.bgl,
+      bglDriftReduce: driftReduceLayout.bgl,
+      bglDriftFinalize: driftFinalizeLayout.bgl,
       pScanSingle2048,
       pScanBlocks,
       pScanBlockSums,
@@ -748,6 +831,14 @@ export async function getSelfContactPipelinesAsync(device: GPUDevice): Promise<S
       pIndirectFinalizePairs,
       pCondZeroU32,
       pCondCopyVec4,
+      pBucketScatterVt,
+      pBucketScatterEe,
+      pDriftResetContact,
+      pDriftReduceContact,
+      pDriftFinalizeContact,
+      pDriftResetDat,
+      pDriftReduceDat,
+      pDriftFinalizeDat,
     };
     return entry.selfContact;
   })();
@@ -841,6 +932,41 @@ export async function getTelemetryPipelinesAsync(device: GPUDevice): Promise<Tel
   return entry.telemetryPromise;
 }
 
+export function getAnimatedBodyPipelinesSync(device: GPUDevice): AnimatedBodyPipelines {
+  const entry = getEntry(device);
+  if (entry.animatedBody) return entry.animatedBody;
+  const built: AnimatedBodyPipelines = {
+    pAnimBodyPredict: mkSync(device, entry, 'animBodyPredict', animBodyPredictWgsl, 'anim_body_predict'),
+    pAnimBodyRestShape: mkSync(device, entry, 'animBodyRestShape', animBodyRestShapeWgsl, 'anim_body_rest_shape'),
+    pAnimBodyLaplacian: mkSync(device, entry, 'animBodyLaplacian', animBodyLaplacianWgsl, 'anim_body_laplacian'),
+    pSurfaceAttachments: mkSync(device, entry, 'surfaceAttachments', surfaceAttachmentsWgsl, 'eval_surface_attachments'),
+  };
+  entry.animatedBody = built;
+  return built;
+}
+
+export async function getAnimatedBodyPipelinesAsync(device: GPUDevice): Promise<AnimatedBodyPipelines> {
+  const entry = getEntry(device);
+  if (entry.animatedBody) return entry.animatedBody;
+  if (entry.animatedBodyPromise) return entry.animatedBodyPromise;
+  entry.animatedBodyPromise = (async () => {
+    const [pAnimBodyPredict, pAnimBodyRestShape, pAnimBodyLaplacian, pSurfaceAttachments] = await Promise.all([
+      mkAsync(device, entry, 'animBodyPredict', animBodyPredictWgsl, 'anim_body_predict'),
+      mkAsync(device, entry, 'animBodyRestShape', animBodyRestShapeWgsl, 'anim_body_rest_shape'),
+      mkAsync(device, entry, 'animBodyLaplacian', animBodyLaplacianWgsl, 'anim_body_laplacian'),
+      mkAsync(device, entry, 'surfaceAttachments', surfaceAttachmentsWgsl, 'eval_surface_attachments'),
+    ]);
+    entry.animatedBody = {
+      pAnimBodyPredict,
+      pAnimBodyRestShape,
+      pAnimBodyLaplacian,
+      pSurfaceAttachments,
+    };
+    return entry.animatedBody;
+  })();
+  return entry.animatedBodyPromise;
+}
+
 export function getRigidPipelinesSync(
   device: GPUDevice,
   precision: 'fp32' | 'f16' = 'fp32',
@@ -858,6 +984,16 @@ export function getRigidPipelinesSync(
     'storage',
     'storage',
   ]);
+  const mmLayout = mkBgl(device, 'bgl-rigidMimicMeasure', [
+    'uniform',
+    'storage',
+    'storage',
+    'read-only-storage',
+    'read-only-storage',
+    'read-only-storage',
+    'storage',
+    'storage',
+  ]);
   const encLabel = precision === 'f16' ? 'rigidNnEncodeF16' : 'rigidNnEncode';
   const encCode = precision === 'f16' ? rigidNnEncodeF16Wgsl : rigidNnEncodeWgsl;
   const updLabel = precision === 'f16' ? 'rigidNnUpdateF16' : 'rigidNnUpdate';
@@ -866,6 +1002,7 @@ export function getRigidPipelinesSync(
   const sclCode = precision === 'f16' ? rigidNnScaleF16Wgsl : rigidNnScaleWgsl;
   const built: RigidPipelines = {
     bglBroadphase: bpLayout.bgl,
+    bglMimicMeasure: mmLayout.bgl,
     pPredict: mkSync(device, entry, 'rigidPredict', rigidPredictWgsl, 'rigid_predict'),
     pJointAngles: mkSync(device, entry, 'rigidJointAngles', rigidJointAnglesWgsl, 'rigid_update_joint_angles'),
     pInertiaForce: mkSync(device, entry, 'rigidForces', rigidForcesWgsl, 'rigid_inertia_force'),
@@ -896,6 +1033,10 @@ export function getRigidPipelinesSync(
     pApplyCheck: mkSync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_and_check'),
     pCommitHistory: mkSync(device, entry, 'rigidCommit', rigidCommitWgsl, 'rigid_commit_history'),
     pApplyCommitSingleWg: mkSync(device, entry, 'rigidApplyCommitSingleWg', rigidApplyCommitSingleWgWgsl, 'rigid_apply_commit_single_wg'),
+    pProjectMimics: mkSync(device, entry, 'rigidMimicProject', rigidMimicProjectWgsl, 'rigid_project_mimics'),
+    pMimicSnapshotBefore: mkSync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_snapshot_before', mmLayout.pl),
+    pMimicSnapshotProposed: mkSync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_snapshot_proposed', mmLayout.pl),
+    pMimicMeasureApplied: mkSync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_measure_applied', mmLayout.pl),
     pFinalize: mkSync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
   };
   if (precision === 'f16') entry.rigidF16 = built;
@@ -920,6 +1061,16 @@ export async function getRigidPipelinesAsync(
       'read-only-storage',
       'read-only-storage',
       'storage',
+      'storage',
+      'storage',
+    ]);
+    const mmLayout = mkBgl(device, 'bgl-rigidMimicMeasure', [
+      'uniform',
+      'storage',
+      'storage',
+      'read-only-storage',
+      'read-only-storage',
+      'read-only-storage',
       'storage',
       'storage',
     ]);
@@ -960,6 +1111,10 @@ export async function getRigidPipelinesAsync(
       pApplyCheck,
       pCommitHistory,
       pApplyCommitSingleWg,
+      pProjectMimics,
+      pMimicSnapshotBefore,
+      pMimicSnapshotProposed,
+      pMimicMeasureApplied,
       pFinalize,
     ] = await Promise.all([
       mkAsync(device, entry, 'rigidPredict', rigidPredictWgsl, 'rigid_predict'),
@@ -992,10 +1147,15 @@ export async function getRigidPipelinesAsync(
       mkAsync(device, entry, 'rigidApply', rigidApplyWgsl, 'rigid_apply_and_check'),
       mkAsync(device, entry, 'rigidCommit', rigidCommitWgsl, 'rigid_commit_history'),
       mkAsync(device, entry, 'rigidApplyCommitSingleWg', rigidApplyCommitSingleWgWgsl, 'rigid_apply_commit_single_wg'),
+      mkAsync(device, entry, 'rigidMimicProject', rigidMimicProjectWgsl, 'rigid_project_mimics'),
+      mkAsync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_snapshot_before', mmLayout.pl),
+      mkAsync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_snapshot_proposed', mmLayout.pl),
+      mkAsync(device, entry, 'rigidMimicMeasure', rigidMimicMeasureWgsl, 'rigid_measure_applied', mmLayout.pl),
       mkAsync(device, entry, 'rigidFinalize', rigidFinalizeWgsl, 'rigid_finalize'),
     ]);
     const built: RigidPipelines = {
       bglBroadphase: bpLayout.bgl,
+      bglMimicMeasure: mmLayout.bgl,
       pPredict,
       pJointAngles,
       pInertiaForce,
@@ -1026,6 +1186,10 @@ export async function getRigidPipelinesAsync(
       pApplyCheck,
       pCommitHistory,
       pApplyCommitSingleWg,
+      pProjectMimics,
+      pMimicSnapshotBefore,
+      pMimicSnapshotProposed,
+      pMimicMeasureApplied,
       pFinalize,
     };
     if (precision === 'f16') entry.rigidF16 = built;
@@ -1051,6 +1215,7 @@ export async function preloadPipelineGroups(
     else if (g === 'skinning') tasks.push(getSkinningPipelinesAsync(device));
     else if (g === 'telemetry') tasks.push(getTelemetryPipelinesAsync(device));
     else if (g === 'analyticSurface') tasks.push(getAnalyticSurfacePipelinesAsync(device));
+    else if (g === 'animatedBody') tasks.push(getAnimatedBodyPipelinesAsync(device));
     else if (g === 'rigid') tasks.push(getRigidPipelinesAsync(device, precision));
   }
   await Promise.all(tasks);

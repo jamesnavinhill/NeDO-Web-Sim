@@ -27,6 +27,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       '/examples/mecanique/index.html',
       '/examples/cascade/index.html',
       '/examples/dancer/index.html',
+      '/examples/contour/index.html',
     ]);
 
     // 2. Atelier Nocturne live physics, wind, fabric swap, telemetry & visual check
@@ -890,5 +891,135 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       }
     }
     expect(violations, `Dancer airtight physics/penetration violations (d2SubstepMs=${samples.d2SubstepMs}ms)`).toEqual([]);
+  });
+
+  test('runs Contour deformable animated dancer torso with live corset skin indentation, A/B rigid toggle, and zero GPU errors', async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const captureDir = process.env.NEDO_CAPTURE_DIR;
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    const onPageErr = (err: Error) => pageErrors.push(err.message);
+    const onConsole = (msg: { type(): string; text(): string }) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    };
+    page.on('pageerror', onPageErr);
+    page.on('console', onConsole);
+
+    await page.goto('/examples/contour/');
+    await page.waitForFunction(
+      () => Boolean((window as unknown as { __contour?: { ready?: boolean } }).__contour?.ready),
+      null,
+      { timeout: 60_000 },
+    );
+
+    const res = await page.evaluate(async () => {
+      interface ContourHook {
+        ready: boolean;
+        simTime: number;
+        stepCount: number;
+        gpuErrors: string[];
+        nanEvents: number;
+        torsoVertCount: number;
+        corsetVertCount: number;
+        bindingModes: () => string[];
+        setDeformable: (on: boolean) => void;
+        setHeatmap: (on: boolean) => void;
+        setRegularization: (m: 'membrane' | 'laplacian' | 'none') => void;
+        selectDance: (id: string) => void;
+        setPaused: (p: boolean) => void;
+        stepFixed: (n: number) => Promise<void>;
+        readMetrics: () => Promise<{ maxDeviationM: number; meanDeviationM: number; indentedVertexCount: number }>;
+        diagnostics: () => Promise<{ nanDetected: boolean; vtOverflow: number; eeOverflow: number }>;
+        reset: () => Promise<void>;
+        renderNow: () => void;
+      }
+      const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.setPaused(true);
+
+      // 1. Deformable mode on live Dance 1 (~1.0s)
+      await c.stepFixed(180);
+      c.renderNow();
+      const deformMetrics = await c.readMetrics();
+      const deformDiag = await c.diagnostics();
+
+      // 2. Switch to Dance 2 & Laplacian regularization briefly to verify live mode switching
+      c.selectDance('dance_03');
+      c.setRegularization('laplacian');
+      await c.stepFixed(60);
+      const lapMetrics = await c.readMetrics();
+      const lapDiag = await c.diagnostics();
+
+      // 3. Switch back to Membrane + Rigid mode A/B comparison (skin must rebound significantly!)
+      c.setRegularization('membrane');
+      c.setDeformable(false);
+      await c.stepFixed(90);
+      const rigidMetrics = await c.readMetrics();
+      const rigidDiag = await c.diagnostics();
+
+      // 4. Switch back to Deformable + reset cleanly
+      c.setDeformable(true);
+      c.selectDance('dance_01');
+      await c.reset();
+      await c.stepFixed(60);
+      c.renderNow();
+      const afterResetMetrics = await c.readMetrics();
+      const afterResetDiag = await c.diagnostics();
+
+      return {
+        bindingModes: c.bindingModes(),
+        torsoVertCount: c.torsoVertCount,
+        corsetVertCount: c.corsetVertCount,
+        gpuErrors: c.gpuErrors,
+        nanEvents: c.nanEvents,
+        deformMetrics,
+        deformDiag,
+        lapMetrics,
+        lapDiag,
+        rigidMetrics,
+        rigidDiag,
+        afterResetMetrics,
+        afterResetDiag,
+      };
+    });
+
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/contour-studio.png` });
+      await page.evaluate(() => {
+        const c = (window as unknown as { __contour: { setHeatmap: (on: boolean) => void; renderNow: () => void } }).__contour;
+        c.setHeatmap(true);
+        c.renderNow();
+      });
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: `${captureDir}/contour-heatmap.png` });
+    }
+
+    page.off('pageerror', onPageErr);
+    page.off('console', onConsole);
+    await page.goto('about:blank');
+
+    expect(pageErrors, 'pageErrors on contour').toEqual([]);
+    expect(consoleErrors, 'consoleErrors on contour').toEqual([]);
+    expect(res.gpuErrors, 'WebGPU uncapturederror on contour').toEqual([]);
+    expect(res.nanEvents).toBe(0);
+    expect(res.bindingModes).toEqual(['webgpu-direct', 'webgpu-direct']);
+    expect(res.torsoVertCount).toBeGreaterThan(1500);
+    expect(res.corsetVertCount).toBeGreaterThan(400);
+    expect(res.deformDiag.nanDetected).toBe(false);
+    expect(res.deformDiag.vtOverflow).toBe(0);
+    expect(res.deformDiag.eeOverflow).toBe(0);
+    expect(res.lapDiag.nanDetected).toBe(false);
+    expect(res.rigidDiag.nanDetected).toBe(false);
+    expect(res.afterResetDiag.nanDetected).toBe(false);
+    // Genuine measurable waist indentation under pre-cinched corset (>= 2 mm)
+    expect(res.deformMetrics.maxDeviationM, 'deformable max skin indentation (m)').toBeGreaterThan(0.002);
+    expect(res.deformMetrics.indentedVertexCount).toBeGreaterThan(50);
+    // Rigid mode suppresses skin indentation strongly compared to deformable mode
+    expect(res.rigidMetrics.maxDeviationM, 'rigid mode suppresses indentation').toBeLessThan(
+      res.deformMetrics.maxDeviationM * 0.35,
+    );
+    expect(res.afterResetMetrics.maxDeviationM).toBeGreaterThan(0.002);
   });
 });

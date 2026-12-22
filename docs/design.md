@@ -1,12 +1,13 @@
 # NeDO Web Physics Library — Architecture & Design Document
 
-**Status:** Shipped Architecture & Living Technical Specification (`nedo-web-sim`, Apache-2.0 — Deformable Phases 1–4 + `NeDORigid` Phases 0–4 complete and verified)  
-**Last Synced:** 11 December 2026  
+**Status:** Shipped Architecture & Living Technical Specification (`nedo-web-sim` v0.7.0, Apache-2.0 — Deformable Phases 1–4 + `NeDORigid` Phases 0–4 + Deformable Animated Character Bodies & Distance-Bucketed Collision complete and verified)  
+**Last Synced:** 22 December 2026  
 **Upstream References:**
-- [`zhojyu/nedo`](https://github.com/zhojyu/nedo) @ commit `df8f8945dabcc45cb35e5b664cddb71f00b40c61` (Apache-2.0) — deformable `NeDO` & Newton-derived DAT
-- [`newton-physics/newton-neural#8`](https://github.com/newton-physics/newton-neural/pull/8) @ commit `64911417bcb9b3fcd5105087c52ba47da4ac3733` (Apache-2.0) — `NeDORigid`, plain-penalty joints & rigid contacts  
+- [`zhojyu/nedo`](https://github.com/zhojyu/nedo) @ commits `df8f8945dabcc45cb35e5b664cddb71f00b40c61`, `14a766475742df020e00b6a6bc626a9781d5d96f`, `7fdfb8c074c44d8257089f992e37cb431ed58933` (Apache-2.0) — deformable `NeDO`, deformable animated character bodies, distance-bucketed contact culling & Newton-derived DAT
+- [`newton-physics/newton-neural#8`](https://github.com/newton-physics/newton-neural/pull/8) @ commits `64911417bcb9b3fcd5105087c52ba47da4ac3733`, `75fe894c5c`, `0cbdd5d6952dec8c0f7e967678264ffc4ad3641e`, `c810b382e1151e0834ed2abfe5d3de81e566df05` (Apache-2.0) — `NeDORigid`, plain-penalty joints, exact SO(3) rotational inertia, mimic joints & rigid contacts  
 **Pretrained Checkpoints:**
-- `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`)
+- `checkpoints/2026-12-05.pt` (`SHA-256: 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`) — default deformable checkpoint
+- `checkpoints/2026-12-08.pt` (`SHA-256: 5df65e05d5b5f9247aa3b35abc78bd22505d395375afcaa14f8263476f85762a`) — opt-in deformable checkpoint (`loadWeights20261208`)
 - `nedo_rigid.pt` (`SHA-256: 1fd90fe10844e9aa858500e9fa2243c9273fc727d7dcd8e10f8027f074fad4be`)
 - `nedo_deformable.pt` (`SHA-256: 11fa281bfa2ab8ab1f95cc37f8f547c54a741297f90e9ccb58b104c077806005`)  
 **Three.js Reference Audited:** `three@0.187.0` (`WebGPURenderer`, `WebGPUBackend`, `WebGPUAttributeUtils`, `StorageBufferAttribute`)  
@@ -278,7 +279,8 @@ An entire frame (`substeps × iterations`) encodes into **one `GPUCommandEncoder
   - `contact.refreshMode: 'substep'` runs 1 broadphase build per substep (executed **after** `predict` DAT + swept collider pushes when `dat === true`, using the prior snapshot for `predict` and rebuilding once on first step / topology / reset / enable / filter / wake) + 1 predict DAT sweep and skips per-iteration conditional broadphase dispatches (vs. `'dat-exact'` default).
 - **Exact Cell-Min Dedup Query + Direct Pair Emission + Explicit Overflow & NaN Monitoring**:
   - Because `fineCell >= 2 * queryRadius` and every regular primitive is AABB-rasterized into `<= 2×2×2` cells, `query_vt` visits at most `2×2×2 = 8` fine cells (down from 27) plus `1–2` coarse cells on mixed-scale meshes, and `query_ee` queries tight `[lo0Exp, hi0Exp]` bounds with asymmetric cross-tier ownership (`Tier 0 -> Tier 1/2`, `Tier 1 -> Tier 2`, same-tier `e1 > e0`) and exact 1-line cell-min deduplication (`gx == max(qLo.x, fLo.x) && ...`) so every overlapping pair is tested at most once with zero missed pairs and zero `±0.5 * maxExt` bloat. Both `query_vt` and `query_ee` hoist `filterRowPtr` once per thread, reject non-overlapping AABBs before loading `w1`, apply binary-search `k`-ring topological filtering before fetching random `candPin` vertex positions, and only then run exact point-triangle / segment-segment distance tests.
-  - Active pairs are emitted directly via `slot = atomicAdd(&pairCounts[kind], 1u)`. If `slot >= capacity`, `atomicAdd(&overflowCounts[kind], 1u)` increments—never silently hidden.
+  - **16-Bucket Conservative Distance Partitioning & Zero-Extra-Dispatch Contact Cutoff** (`spatialHashQuery{Vt,Ee}.wgsl`, `hashBucketCompact.wgsl`, `indirectCtrl.wgsl`, `datCommit.wgsl`, `driftCutoff.wgsl`, `driftCutoffFinalize.wgsl`): during spatial-hash narrowphase pair emission, each VT/EE pair is tagged in its top 4 bits (`bucket << 28`) using 16 non-uniform distance fractions (`BUCKET_FRACS[0..15]`) of `queryRadius` and compacted into contiguous distance-sorted slices (`vtPairs` / `eePairs`) via prefix sums on refresh. `datCommit.wgsl` tracks the exact maximum vertex drift `||x - refPos||²` since the last snapshot in `refreshFlag[3]` via a 64-lane workgroup reduction (zero extra passes), and `finalize_pair_indirect` computes the conservative contact cutoff `(contactRadius + 2·dMax) * 1.002 + 1e-4` directly in-place (zero extra contact drift-reduction dispatches in `dat-exact` mode), while primary DAT sweeps reduce `(dMax, sMax)` and skip snapshot pairs guaranteed `gap > 2·(dMax + sMax)`. `WorldDiagnostics` exposes `evaluatedContactVtPairs`, `evaluatedContactEePairs`, `evaluatedDatVtPairs`, and `evaluatedDatEePairs`.
+  - **Deformable Animated Character Bodies & Live Surface Attachments** (`animBodyPredict.wgsl`, `animBodyRestShape.wgsl`, `animBodyLaplacian.wgsl`, `surfaceAttachments.wgsl`): animated character skin meshes (`world.addAnimatedBody()`) participate directly inside the deformable NeDO pass using a negative mass sentinel (`posMass.w = -targetStiffness * scale < 0`), evaluating target-tracking springs `k_target * (x - target)` plus optional per-substep animated rest-shape membrane stretching (`membrane`) or edge Laplacian (`laplacian`) regularization, and colliding two-way with cloth/soft bodies via VT/EE contact (`bodyContactRadius` / `bodyContactStiffness`) + DAT. Live surface attachments (`world.addSurfaceAttachment()`) evaluate animated barycentric triangle anchors + orthonormal local offsets directly on GPU into `springsBuf` before `energyConstraints.wgsl`.
   - Non-blocking 24-byte `overflowStagingBuf` monitor piggybacks `diagU32[2]` (`nanFlag`) and `refreshFlag[2]` (`colliderCullOverflow`) alongside VT/EE/rigid overflow counters: automatically emits `world.on('nanDetected', ...)` during normal GPU stepping, suppresses pair-buffer auto-growth during a `NaN` storm, and otherwise fires `world.on('contactOverflow', info)` AND grows pair buffer capacity `2×` before the next frame.
 - **Tet-DAT Inversion Guard, Twist-Free Swept Kinematic DAT & Substep Interpolation**:
   - `datTruncateTet.wgsl` checks every tetrahedron's cubic volume polynomial $J(t) = \det(F(t))$ along the linear step $x^{(k)} \to x^{\text{proposed}}$ using Bernstein convex-hull fast rejection and monotone critical-point bisection, writing `atomicMin` into `fractionsU32` whenever $J(t) < J_{\min}$.
@@ -575,9 +577,10 @@ nedo-web-sim/
 │   ├── verify-pkg.mjs                  # npm pack + clean isolated consumer verifier
 │   └── vite-test-server.mjs            # Local Vite server helper for Playwright harness
 ├── assets/
-│   ├── examples.png, atelier.jpg, gelee.jpg, mecanique.jpg, cascade.jpg, dancer.jpg
+│   ├── examples.png, atelier.jpg, gelee.jpg, mecanique.jpg, cascade.jpg, dancer.jpg, contour.jpg
 │   └── weights/
 │       ├── nedo-2026-12-05.{fp32,fp16}.nedw + .manifest.json
+│       ├── nedo-2026-12-08.{fp32,fp16}.nedw + .manifest.json
 │       ├── nedo-rigid-pr8.{fp32,fp16}.nedw + .manifest.json
 │       └── nedo-deformable-local-pr8.{fp32,fp16}.nedw + .manifest.json
 ├── src/
@@ -610,12 +613,14 @@ nedo-web-sim/
 │   │           ├── predict.wgsl, energy{Cloth,ClothBend,Tet,Vertex,Constraints}.wgsl, gatherGrad.wgsl
 │   │           ├── energyContact{Vt,Ee}.wgsl, bvhTrimesh.wgsl
 │   │           ├── nn{Reduce,Encode,EncodeF16,Update,UpdateF16,Finish,ProposeCommitNoDat,ProposeDatInit}.wgsl
-│   │           ├── spatialHash{Build,QueryVt,QueryEe}.wgsl, prefixSum.wgsl, indirectCtrl.wgsl, condUtils.wgsl
+│   │           ├── spatialHash{Build,QueryVt,QueryEe}.wgsl, hashBucketCompact.wgsl, driftCutoff.wgsl, driftCutoffFinalize.wgsl
+│   │           ├── prefixSum.wgsl, indirectCtrl.wgsl, condUtils.wgsl
+│   │           ├── animBody{Predict,RestShape,Laplacian}.wgsl, surfaceAttachments.wgsl
 │   │           ├── dat{Init,PinSweep,TruncateVt,TruncateEe,TruncateTet,Commit}.wgsl
 │   │           ├── renderExport.wgsl, renderSkin.wgsl, skinNormals.wgsl, vertexPatch.wgsl, bodyTelemetry.wgsl
 │   │           ├── bodyAabbReduce.wgsl, bodyBroadphaseCull.wgsl, bodyBroadphaseWake.wgsl, bodyWakeNeighbors.wgsl
 │   │           ├── analyticSurfaceCull.wgsl, energyAnalyticSurface.wgsl, datAnalyticSurface.wgsl
-│   │           └── rigid*.wgsl         # Complete NeDORigid FP32/F16 NN, joints, manifolds, coupling & DAT
+│   │           └── rigid*.wgsl         # Complete NeDORigid FP32/F16 NN, exact SO(3) inertia, mimic joints, manifolds, coupling & DAT
 │   ├── three/
 │   │   ├── index.ts                    # 'nedo-web-sim/three' subpath entry
 │   │   ├── ThreeBinding.ts             # WebGPURenderer, WebGLRenderer, ThreeRigidBinding & ThreeSyncGroup
@@ -631,7 +636,8 @@ nedo-web-sim/
 │   ├── gelee/                          # Graded-stiffness tet soft bodies with barycentric skinning
 │   ├── mecanique/                      # NeDORigid: PD gripper + soft ball, grabbable pendulum + silk, weight + cushion
 │   ├── cascade/                        # Multi-instance sunlit atrium: 40 pooled orbs + linen hammock + 38 colliders + RenderPipeline/GTAO/Bloom/AgX
-│   ├── dancer/                         # Full-length unified silk satin gown + sheer chiffon cape on a 46-collider animated dancer (kinematicInterpolation + swept DAT + analyticSurfaceContact)
+│   ├── dancer/                         # Full-length unified silk satin gown + sheer chiffon cape on a 48-collider animated dancer (kinematicInterpolation + swept DAT + analyticSurfaceContact)
+│   ├── contour/                        # Deformable animated dancer torso + pre-cinched satin corset with live mm skin indentation, TSL heatmap & A/B rigid toggle
 │   └── shared/hud.css                  # Shared showcase HUD styling
 ├── tests/
 │   ├── fixtures/                       # Golden PyTorch / PR #8 parity JSON fixtures
@@ -726,8 +732,10 @@ To support dynamic rigid bodies, multi-body stacking, articulated chains/gripper
   - Supports both **FP32** (`@workgroup_size(192)` transposed coalesced hidden weights) and **`shader-f16`** (`@workgroup_size(192)` K-blocked `vec4<f16>` weights and native `vec4<f16>` FMAs when `precision: 'auto'` / `'f16'`), while keeping physics forces/contacts, parallel-transported history, RMS normalization, LayerNorm stats, GELU/SiLU/residuals, group pooling, `dir2`/`scale2` heads, and `log_scale` strictly in FP32.
   - For typical scenes (`numBodies <= 64`, `numObjects <= 64`, `numGroups <= 64`), single-workgroup fused kernels (`rigidNnPreSingleWg.wgsl` and `rigidApplyCommitSingleWg.wgsl`) collapse the 3 pre-network dispatches and 2 post-network apply/commit dispatches into 1 dispatch each, with automatic fallback to multi-workgroup dispatches for larger scenes.
   - In-place zeroing of `rigidPoolAtomic`, `rigidObjStats`, and `rigidGroupState.w` inside `rigidNnScale` and `rigidCommit` eliminates per-iteration clear dispatches.
-- **Plain-Penalty Articulation Joints (Tier 1)**:
+- **Plain-Penalty Articulation Joints & Mimic Constraints (Tier 1 + v0.7.0)**:
   - `fixed`, `ball`, `revolute`, `prismatic`, and `distance` joints with optional PD drives (`driveStiffness`, `driveDamping`, live `setTargetPosition` / `setTargetVelocity` without topology rebuild) and angle/distance limits (`limitLower`, `limitUpper`, `limitStiffness`, `limitDamping`), plus `collideConnected` (default `false`).
+  - **Mimic Joints (`JointMimicDescriptor`)**: `revolute` and `prismatic` joints support `mimic: { joint, multiplier, offset }` (`rigidMimicProject.wgsl`, `rigidMimicMeasure.wgsl`), grouping leader/follower trees via union-find and projecting follower poses after each optimizer update before committing the **actual post-projection pose delta** to `NeDORigid`'s 3-step history (retaining the fused single-WG fast path whenever `numMimics === 0`).
+  - **Exact SO(3) Rotational Inertia & Non-Finite Scale Guards (`rigidForces.wgsl`, `rigidApply.wgsl`)**: anisotropic body rotational inertia evaluates the exact inverse-transpose left Jacobian of SO(3) (`I·θ + ½·(θ×(I·θ)) + c(θ)·(θ×(θ×(I·θ)))`) with `relative_rotation(q, q_inert)` (eliminating small-angle approximation error and guaranteeing zero torque at `q` and `-q`), and scale updates guard against non-finite outputs.
   - Matches Newton `SolverNeDO` (`rigid_compliant_alm = False`, zero dual multipliers, zero 6×6 Hessians, zero graph coloring).
 - **Compound Primitive Shapes & Analytical Mass/Inertia (`src/core/rigidMass.ts`)**:
   - Supports `sphere`, `box`, and local-Y `capsule` shapes per body, automatically computing total mass, center of mass, and body-frame 3×3 inertia tensor via the parallel-axis theorem when omitted. The shapeless fallback does not override the analytic mass properties of small shapes. Inertia inversion tests singularity after removing the tensor scale, so small but well-conditioned bodies retain angular response.
