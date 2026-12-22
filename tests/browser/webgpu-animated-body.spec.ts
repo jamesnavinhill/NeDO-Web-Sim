@@ -6,6 +6,41 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
     await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
   });
 
+  test('surface attachment packed slots survive removal of preceding constraints', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error('No WebGPU adapter');
+      const device = await adapter.requestDevice();
+      const errors: string[] = [];
+      device.onuncapturederror = (e) => errors.push(e.error.message);
+      async function run(repack: boolean) {
+        const world = await Nedo.createWorld({ device, gravity: [0, 0, 0], contact: { dat: false, selfContact: false } });
+        try {
+          const skin = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 1, segmentsY: 1 });
+          const host = world.addAnimatedBody({ ...skin, pinnedVertices: [0, 1, 2, 3] });
+          const garment = world.addCloth(Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 1, segmentsY: 1, center: [0, 0.7, 0] }));
+          const dummySpring = repack ? world.addSpring({ body: garment, vertexIndex: 1, target: [0, 0, 0], stiffness: 0 }) : undefined;
+          const dummyAtt = repack ? world.addSurfaceAttachment({ body: garment, surfaceBody: host, vertexIndex: 2, triangleIndex: 0, barycentric: [1, 0, 0], enabled: false }) : undefined;
+          const anchor = world.addSurfaceAttachment({ body: garment, surfaceBody: host, vertexIndex: 0, triangleIndex: 0, barycentric: [1, 0, 0], stiffness: 100 });
+          world.step(1);
+          dummySpring?.dispose(); dummyAtt?.dispose();
+          anchor.setLocalOffset([0.03, 0, 0]);
+          world.step(4);
+          return Array.from(await garment.readPositions());
+        } finally { world.dispose(); }
+      }
+      try {
+        const repacked = await run(true);
+        const control = await run(false);
+        await device.queue.onSubmittedWorkDone();
+        return { repacked, control, errors };
+      } finally { device.destroy(); }
+    });
+    expect(result.errors).toEqual([]);
+    for (let i = 0; i < result.repacked.length; i++) expect(result.repacked[i]).toBeCloseTo(result.control[i], 5);
+  });
+
   test('matches CPU reference within < 1e-4 across membrane, laplacian, and none modes + live surface attachments', async ({
     page,
   }) => {
