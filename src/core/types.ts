@@ -558,9 +558,9 @@ export interface SurfaceAttachmentDescriptor {
   localOffset?: Vec3Tuple;
   /** Attachment spring stiffness in N/m. Default: `1000`. */
   stiffness?: number;
-  /** Optional maximum force magnitude in Newtons (0 = uncapped). Default: `0`. */
+  /** Optional finite, non-negative maximum force magnitude in Newtons (0 = uncapped). Default: `0`. */
   maxForce?: number;
-  /** Optional velocity damping in N·s/m. Default: `0`. */
+  /** Optional finite, non-negative velocity damping in N·s/m. Default: `0`. */
   damping?: number;
   /** Whether this attachment starts enabled. Default: `true`. */
   enabled?: boolean;

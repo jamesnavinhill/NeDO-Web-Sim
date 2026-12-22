@@ -4573,8 +4573,14 @@ export class NedoWorld implements World {
       throw new ConfigValidationError('addSurfaceAttachment: localOffset must be finite.');
     }
     const stiffness = desc.stiffness ?? 1000;
-    const maxForce = Math.max(0, desc.maxForce ?? 0);
-    const damping = Math.max(0, desc.damping ?? 0);
+    const maxForce = desc.maxForce ?? 0;
+    const damping = desc.damping ?? 0;
+    if (!Number.isFinite(maxForce) || maxForce < 0) {
+      throw new ConfigValidationError(`addSurfaceAttachment: maxForce must be finite and >= 0 (got ${maxForce}).`);
+    }
+    if (!Number.isFinite(damping) || damping < 0) {
+      throw new ConfigValidationError(`addSurfaceAttachment: damping must be finite and >= 0 (got ${damping}).`);
+    }
     if (!Number.isFinite(stiffness) || stiffness < 0) {
       throw new ConfigValidationError(`addSurfaceAttachment: stiffness must be finite and >= 0 (got ${stiffness}).`);
     }
