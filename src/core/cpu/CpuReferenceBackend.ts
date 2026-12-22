@@ -1594,6 +1594,13 @@ export function stepCpuReference(
       continue;
     }
     if (state.pinned[i]) {
+      // A pinned animated vertex follows its pin, but its animation history
+      // still advances so removing the pin cannot replay stale motion.
+      if (state.masses[i] < 0 && animPrev && animNext) {
+        animPrev[o] += animAlpha * (animNext[o] - animPrev[o]);
+        animPrev[o + 1] += animAlpha * (animNext[o + 1] - animPrev[o + 1]);
+        animPrev[o + 2] += animAlpha * (animNext[o + 2] - animPrev[o + 2]);
+      }
       inertial[o] = state.pinTargets[o];
       inertial[o + 1] = state.pinTargets[o + 1];
       inertial[o + 2] = state.pinTargets[o + 2];

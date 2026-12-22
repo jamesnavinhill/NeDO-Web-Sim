@@ -613,3 +613,43 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
     expect(res.sleepAfter).toBe(0);
   });
 });
+
+test('removing an animated pin does not replay earlier animation displacement', async ({ page }) => {
+  await page.goto('/tests/browser/harness.html');
+  await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+  const res = await page.evaluate(async () => {
+    const { Nedo } = window.__nedoHarness;
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error('No WebGPU adapter');
+    const device = await adapter.requestDevice();
+    const errors: string[] = [];
+    device.onuncapturederror = (e) => errors.push(e.error.message);
+    const run = async (teleport: boolean) => {
+      const world = await Nedo.createWorld({ device, gravity: [0, 0, 0], contact: { dat: false, selfContact: false }, fixedDt: 1 / 300 });
+      try {
+        const mesh = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 1, segmentsY: 1 });
+        const body = world.addAnimatedBody({ ...mesh, pinnedVertices: [0, 1, 2, 3], regularization: 'none', targetStiffness: 100 });
+        world.step(1);
+        const targets = new Float32Array(mesh.positions);
+        for (let i = 0; i < targets.length; i += 3) targets[i + 1] += 0.1;
+        body.setTargetPositions(targets, { teleport });
+        body.setPinTargets([0, 1, 2, 3], targets);
+        world.step(1);
+        const before = (await body.readPositions())[1];
+        body.unpinVertex(0);
+        world.step(1);
+        return { before, target: targets[1], after: Array.from(await body.readPositions()) };
+      } finally { world.dispose(); }
+    };
+    try {
+      const ordinary = await run(false);
+      const snapped = await run(true);
+      await device.queue.onSubmittedWorkDone();
+      return { ordinary, snapped, errors };
+    } finally { device.destroy(); }
+  });
+  expect(res.errors).toEqual([]);
+  expect(res.ordinary.before).toBeCloseTo(res.ordinary.target, 6);
+  expect(res.snapped.before).toBeCloseTo(res.snapped.target, 6);
+  for (let i = 0; i < res.ordinary.after.length; i++) expect(res.ordinary.after[i]).toBeCloseTo(res.snapped.after[i], 5);
+});

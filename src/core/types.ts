@@ -1184,6 +1184,7 @@ export interface AnimatedBody extends DeformableBody {
   /**
    * Uploads the next animation frame's skinned vertex positions (`length === vertexCount * 3`, meters).
    * Participates in `WorldOptions.kinematicInterpolation` across substeps unless `{ teleport: true }` is passed.
+   * Animation target history advances for active pinned vertices too; removing a pin does not replay earlier target motion.
    */
   setTargetPositions(positions: Float32Array, options?: KinematicTransformOptions): void;
   /** Updates base target spring stiffness in N/m live without topology rebuild. */
