@@ -1829,3 +1829,45 @@ test.describe('nedo-web-sim WebGPU multi-instance scaling, aligned groups & acti
     expect(res.finalYs[1], 'dz=-0.015 orb must slide off frictionless bar instead of sticking at minGap').toBeLessThan(-1.0);
   });
 });
+
+test('idle animated body can sleep while the same target pose is submitted every frame', async ({ page }) => {
+  await page.goto('/tests/browser/harness.html');
+  await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+  const res = await page.evaluate(async () => {
+    const { Nedo } = window.__nedoHarness;
+    const world = await Nedo.createWorld({ gravity: [0, 0, 0], fixedDt: 1 / 300,
+      sleeping: { enabled: true, speedThreshold: 0.02, quietTime: 0.01 },
+      contact: { dat: false, selfContact: false } });
+    const errors: string[] = [];
+    world.device!.onuncapturederror = (e) => errors.push(e.error.message);
+    try {
+      const mesh = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2 });
+      const body = world.addAnimatedBody({ ...mesh, targetStiffness: 500 });
+      for (let i = 0; i < 15 && !body.isSleeping; i++) {
+        world.step(10);
+        await world.device!.queue.onSubmittedWorkDone();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      const sleepingBefore = body.isSleeping;
+      const frames: { sleeping: boolean; substeps: number }[] = [];
+      for (let frame = 0; frame < 5; frame++) {
+        body.setTargetPositions(mesh.positions);
+        world.step(1);
+        await world.device!.queue.onSubmittedWorkDone();
+        frames.push({ sleeping: body.isSleeping, substeps: world.getStats().lastSubstepCount });
+      }
+      const moved = new Float32Array(mesh.positions);
+      for (let i = 0; i < moved.length; i += 3) moved[i + 1] += 0.05;
+      body.setTargetPositions(moved);
+      const woken = !body.isSleeping;
+      world.step(1);
+      await world.device!.queue.onSubmittedWorkDone();
+      return { sleepingBefore, frames, woken, substeps: world.getStats().lastSubstepCount, errors };
+    } finally { world.dispose(); }
+  });
+  expect(res.errors).toEqual([]);
+  expect(res.sleepingBefore).toBe(true);
+  expect(res.frames).toEqual(Array.from({ length: 5 }, () => ({ sleeping: true, substeps: 0 })));
+  expect(res.woken).toBe(true);
+  expect(res.substeps).toBe(1);
+});
