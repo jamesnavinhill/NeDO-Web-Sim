@@ -1182,7 +1182,7 @@ export interface AnimatedBody extends DeformableBody {
   readonly friction: number;
 
   /**
-   * Uploads the next animation frame's skinned vertex positions (`length === vertexCount * 3`, meters).
+   * Uploads the next animation frame's skinned vertex positions (`length === vertexCount * 3`, meters). Identical settled targets without an explicit teleport are a no-op.
    * Participates in `WorldOptions.kinematicInterpolation` across substeps unless `{ teleport: true }` is passed.
    * Animation target history advances for active pinned vertices too; removing a pin does not replay earlier target motion.
    */

@@ -3215,8 +3215,12 @@ export class NedoWorld implements World {
             const d2 = dx * dx + dy * dy + dz * dz;
             if (d2 > maxAnimD2) maxAnimD2 = d2;
           }
-          rec.animNextTarget!.set(positions.subarray(0, expected));
           const snap = options?.teleport === true;
+          // Frame-driven animation clients may submit an unchanged pose every
+          // frame. Do not wake settled groups or rebuild rest shapes for that
+          // no-op. Pending motion and explicit teleport semantics still apply.
+          if (!snap && !rec.animTargetsDirty && !rec.animHasMotion && maxAnimD2 === 0) return;
+          rec.animNextTarget!.set(positions.subarray(0, expected));
           if (snap) {
             rec.animPrevTarget!.set(rec.animNextTarget!);
             rec.animTargetsSnapPrev = true;

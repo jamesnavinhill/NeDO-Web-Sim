@@ -206,6 +206,7 @@ When fitted garments (bodices, corsets, belts, waistbands, straps) should visibl
 - **Choose `regularization: 'membrane'` (recommended):** Recomputes per-triangle animated rest shapes (`animBodyRestShape.wgsl`) whenever targets or regularization change so skin stretches smoothly across indentations without stiffening during character bends.
 - **Anchor garments with `world.addSurfaceAttachment(...)`:** Tethers cloth vertices to barycentric points + local normal offsets on `AnimatedBody` triangles on GPU (`surfaceAttachments.wgsl`) with **relative-velocity damping** against the moving surface target, tracking skin yield automatically without CPU readbacks or world-space drag. Disabling the host suspends its attachment springs without keeping settled garments awake; re-enabling it wakes the attached garments.
 - **Update targets once per frame:** Call `animBody.setTargetPositions(targets, { teleport })` (and `setPinTargets` for pinned seam rings) once per render frame — `kinematicInterpolation: true` interpolates targets smoothly across all substeps inside 1 `GPUCommandEncoder` (including inside `ThreeSyncGroup.advanceAndSync()`). Active pinned vertices still consume animation target updates, preventing old motion from being replayed when a pin is removed.
+- **Idle animation:** exact repeats of a settled target without explicit teleport do not upload, rebuild rest shapes, or wake sleeping bodies.
 
 ---
 
