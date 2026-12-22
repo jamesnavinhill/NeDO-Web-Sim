@@ -159,6 +159,16 @@ function validateResetSnapshot(
   }
 }
 
+function maxVertexSpeed(velocities: Float32Array): number {
+  let maxV2 = 0;
+  for (let i = 0; i < velocities.length; i += 3) {
+    const vx = velocities[i], vy = velocities[i + 1], vz = velocities[i + 2];
+    const v2 = vx * vx + vy * vy + vz * vz;
+    if (v2 > maxV2) maxV2 = v2;
+  }
+  return Math.sqrt(maxV2);
+}
+
 function validateCollisionBits(val: number | undefined, name: string): number {
   if (val === undefined) return 0xffff;
   if (!Number.isInteger(val) || val < 0 || val > 0xffff) {
@@ -206,6 +216,8 @@ interface InternalBodyRecord {
   initialPositions: Float32Array;
   positions: Float32Array;
   velocities: Float32Array;
+  /** Known speed at creation/reset of an initially disabled body; consumed when enabled. */
+  pendingBallisticSpeed?: number;
   masses: Float32Array;
   pinned: Uint8Array;
   pinnedCount: number;
@@ -1966,6 +1978,11 @@ export class NedoWorld implements World {
 
     this.bodies.push(rec);
     this.topologyDirty = true;
+    if (desc.initialVelocities) {
+      const speed = maxVertexSpeed(initVel);
+      if (rec.enabled) this.ballisticSpeedFloor = Math.max(this.ballisticSpeedFloor, speed);
+      else rec.pendingBallisticSpeed = speed;
+    }
 
     const handle = this.createBodyHandle(rec) as ClothBody;
     this.bodyHandleMap.set(handle, rec);
@@ -2089,6 +2106,11 @@ export class NedoWorld implements World {
 
     this.bodies.push(rec);
     this.topologyDirty = true;
+    if (desc.initialVelocities) {
+      const speed = maxVertexSpeed(initVel);
+      if (rec.enabled) this.ballisticSpeedFloor = Math.max(this.ballisticSpeedFloor, speed);
+      else rec.pendingBallisticSpeed = speed;
+    }
 
     const handle = this.createBodyHandle(rec) as SoftBody;
     this.bodyHandleMap.set(handle, rec);
@@ -2258,6 +2280,10 @@ export class NedoWorld implements World {
           world.constraintsDirty = true;
         }
         if (enabled) {
+          if (rec.pendingBallisticSpeed !== undefined) {
+            world.ballisticSpeedFloor = Math.max(world.ballisticSpeedFloor, rec.pendingBallisticSpeed);
+            rec.pendingBallisticSpeed = undefined;
+          }
           world.wakeGroup(rec.solverGroup);
         } else if (world.sleepingCfg.enabled) {
           rec.wakeNeighborsPending = true;
@@ -3018,20 +3044,14 @@ export class NedoWorld implements World {
         }
         world.wakeGroup(rec.solverGroup);
         rec.positions.set(positions ?? rec.restPositions);
-        if (velocities) {
-          rec.velocities.set(velocities);
-          let maxV2 = 0;
-          for (let i = 0; i < expected; i += 3) {
-            const vx = velocities[i], vy = velocities[i + 1], vz = velocities[i + 2];
-            const v2 = vx * vx + vy * vy + vz * vz;
-            if (v2 > maxV2) maxV2 = v2;
-          }
-          if (maxV2 > 0) {
-            const maxV = Math.sqrt(maxV2);
-            if (maxV > world.ballisticSpeedFloor) world.ballisticSpeedFloor = maxV;
-          }
+        if (velocities) rec.velocities.set(velocities);
+        else rec.velocities.fill(0);
+        const resetSpeed = velocities ? maxVertexSpeed(velocities) : 0;
+        if (rec.enabled) {
+          world.ballisticSpeedFloor = Math.max(world.ballisticSpeedFloor, resetSpeed);
+          rec.pendingBallisticSpeed = undefined;
         } else {
-          rec.velocities.fill(0);
+          rec.pendingBallisticSpeed = resetSpeed;
         }
         // Reset pinTargets & prevPinTargets atomically to the reset positions so pinned
         // vertices never snap or interpolate back to stale pre-reset poses!

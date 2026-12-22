@@ -410,7 +410,7 @@ export interface ClothDescriptor {
   triangles: Uint32Array | Uint16Array;
   /** Optional initial positions (defaults to `positions`). */
   initialPositions?: Float32Array;
-  /** Optional initial velocities [vx0, vy0, vz0, ...] in m/s. */
+  /** Optional initial velocities [vx0, vy0, vz0, ...] in m/s; used to seed adaptive DAT prediction budgeting on activation. */
   initialVelocities?: Float32Array;
   /** Material parameters (defaults to ClothPresets.cotton). */
   material?: Partial<ClothMaterial>;
@@ -449,7 +449,7 @@ export interface SoftBodyDescriptor {
   tetrahedra: Uint32Array;
   /** Optional initial positions (defaults to `positions`). */
   initialPositions?: Float32Array;
-  /** Optional initial velocities [vx0, vy0, vz0, ...] in m/s. */
+  /** Optional initial velocities [vx0, vy0, vz0, ...] in m/s; used to seed adaptive DAT prediction budgeting on activation. */
   initialVelocities?: Float32Array;
   /** Material parameters (defaults to SoftBodyPresets.rubber). */
   material?: Partial<SoftBodyMaterial>;

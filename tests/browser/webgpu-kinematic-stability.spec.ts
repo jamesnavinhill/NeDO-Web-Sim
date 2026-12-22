@@ -3089,3 +3089,51 @@ test.describe('nedo-web-sim WebGPU kinematic stability, swept DAT, NaN containme
     expect(res.cpuPeakLs).toBeLessThanOrEqual(res.maxExpectedLogScale);
   });
 });
+
+test('ballistic initial velocities have the same DAT prediction budget as reset velocities', async ({ page }) => {
+  await page.goto('/tests/browser/harness.html');
+  await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
+  const res = await page.evaluate(async () => {
+    const { Nedo } = window.__nedoHarness;
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error('No WebGPU adapter');
+    const device = await adapter.requestDevice();
+    const errors: string[] = [];
+    device.onuncapturederror = (e) => errors.push(e.error.message);
+    async function run(reset: boolean, type: 'cloth' | 'softbody', pooled: boolean) {
+      const world = await Nedo.createWorld({ device, fixedDt: 1 / 180, solverIterations: 5,
+        gravity: [0, -9.81, 0], contact: { dat: true, datGamma: 0.85, selfContact: true,
+          refreshMode: 'dat-exact', queryRadius: 0.014, clothContactRadius: 0.0025, clothContactStiffness: 400 } });
+      try {
+        const grid = Nedo.createClothGrid({ width: 0.24, height: 0.24, segmentsX: 3, segmentsY: 3, center: [0, 1, 0], orientation: 'xz' });
+        const tet = Nedo.createTetBox({ size: [0.2, 0.2, 0.2], cells: [1, 1, 1], center: [0, 1, 0] });
+        const mesh = type === 'cloth' ? grid : tet;
+        const velocity = new Float32Array(mesh.positions.length);
+        for (let i = 0; i < velocity.length; i += 3) velocity[i + 1] = 5.5;
+        const body = type === 'cloth'
+          ? world.addCloth({ ...grid, initialVelocities: reset ? undefined : velocity, enabled: !pooled, material: { ...Nedo.ClothPresets.silk, dampingRate: 0 } })
+          : world.addSoftBody({ ...tet, initialVelocities: reset ? undefined : velocity, enabled: !pooled, material: { ...Nedo.SoftBodyPresets.rubber, dampingRate: 0 } });
+        if (reset) body.reset(mesh.positions, velocity);
+        if (pooled) {
+          world.step(1);
+          body.setEnabled(true);
+        }
+        world.step(1);
+        return Array.from(await body.readPositions());
+      } finally { world.dispose(); }
+    }
+    try {
+      const comparisons = [];
+      for (const type of ['cloth', 'softbody'] as const) {
+        for (const pooled of [false, true]) comparisons.push({ type, pooled, direct: await run(false, type, pooled), reset: await run(true, type, pooled) });
+      }
+      await device.queue.onSubmittedWorkDone();
+      return { comparisons, errors };
+    } finally { device.destroy(); }
+  });
+  expect(res.errors).toEqual([]);
+  for (const { type, pooled, direct, reset } of res.comparisons) {
+    const max = Math.max(...direct.map((x, i) => Math.abs(x - reset[i])));
+    expect.soft(max, `${type}, pooled=${pooled}`).toBeLessThan(5e-6);
+  }
+});
