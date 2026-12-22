@@ -634,7 +634,7 @@ The bundled deformable weights (`assets/weights/nedo-2026-12-05.{fp32,fp16}.nedw
 
 ```bash
 python3 scripts/convert-checkpoint.py /path/to/2026-12-05.pt --out-dir assets/weights
-python3 scripts/convert-checkpoint.py /path/to/2026-12-08.pt --out-dir assets/weights
+python3 scripts/convert-checkpoint.py /path/to/2026-12-08.pt --checkpoint 2026-12-08 --out-dir assets/weights
 python3 scripts/convert-newton-checkpoint.py convert rigid /path/to/nedo_rigid.pt --out-dir assets/weights
 python3 scripts/convert-newton-checkpoint.py convert deformable-local /path/to/nedo_deformable.pt --out-dir assets/weights
 ```

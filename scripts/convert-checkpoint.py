@@ -3,9 +3,9 @@
 
 Does NOT call pickle.load() or require PyTorch. Parses archive/data.pkl opcodes safely via
 stdlib pickletools, verifies input SHA-256 and exact tensor shapes, and writes:
-  - <out_dir>/nedo-2026-12-05.fp32.nedw
-  - <out_dir>/nedo-2026-12-05.fp16.nedw
-  - <out_dir>/nedo-2026-12-05.manifest.json
+  - <out_dir>/nedo-<checkpoint>.fp32.nedw
+  - <out_dir>/nedo-<checkpoint>.fp16.nedw
+  - <out_dir>/nedo-<checkpoint>.manifest.json
 """
 
 from __future__ import annotations
@@ -32,9 +32,7 @@ KNOWN_CHECKPOINTS = {
         "source_path": "checkpoints/2026-12-08.pt",
     },
 }
-EXPECTED_INPUT_SHA256 = KNOWN_CHECKPOINTS["2026-12-05"]["sha256"]
 UPSTREAM_REPO = "https://github.com/zhojyu/nedo"
-UPSTREAM_COMMIT = KNOWN_CHECKPOINTS["2026-12-05"]["commit"]
 
 # Canonical tensor order and expected shapes for LearnedOptimizer(width=96, depth=1)
 CANONICAL_TENSORS: list[tuple[str, tuple[int, ...]]] = [
@@ -198,9 +196,11 @@ def convert(
     checkpoint_name: str = "2026-12-05",
 ) -> None:
     meta = KNOWN_CHECKPOINTS.get(checkpoint_name)
+    if meta is None:
+        raise ValueError(f"Unknown checkpoint identifier {checkpoint_name!r}; expected one of {', '.join(KNOWN_CHECKPOINTS)}")
     raw_pt = input_path.read_bytes()
     actual_sha256 = hashlib.sha256(raw_pt).hexdigest()
-    expected_sha = meta["sha256"] if meta else EXPECTED_INPUT_SHA256
+    expected_sha = meta["sha256"]
     if verify_sha256 and actual_sha256 != expected_sha:
         raise ValueError(
             f"Input SHA-256 mismatch!\n  got:      {actual_sha256}\n  expected: {expected_sha}"
@@ -270,8 +270,8 @@ def convert(
         "license": "Apache-2.0",
         "upstream": {
             "repository": UPSTREAM_REPO,
-            "commit": meta["commit"] if meta else UPSTREAM_COMMIT,
-            "sourcePath": meta["source_path"] if meta else f"checkpoints/{checkpoint_name}.pt",
+            "commit": meta["commit"],
+            "sourcePath": meta["source_path"],
             "sourceSha256": actual_sha256,
         },
         "network": {
@@ -316,7 +316,8 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint",
         default="2026-12-05",
-        help="Checkpoint identifier (e.g. 2026-12-05 or 2026-12-08)",
+        choices=tuple(KNOWN_CHECKPOINTS),
+        help="Known upstream checkpoint identifier; defaults to 2026-12-05",
     )
     parser.add_argument("--no-verify-sha256", action="store_true")
     args = parser.parse_args()
