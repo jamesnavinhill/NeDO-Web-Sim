@@ -198,13 +198,14 @@ Three.js `WebGPURenderer` allocates vertex `GPUBuffer`s lazily when a mesh is fi
 
 ### 2.8 Deformable Animated Character Bodies (`addAnimatedBody`) & Live Surface Attachments
 
-When tight garments (corsets, belts, waistbands, straps) should visibly indent the character's surface in return (as in `examples/contour/`):
+When fitted garments (bodices, corsets, belts, waistbands, straps) should visibly indent and reshape the character's surface in return (as in `examples/contour/`):
 
-- **Extract a clean manifold patch** of the character's skinned mesh where indentation occurs (e.g., waist/ribcage/hips), weld seams (`weldSurfaceMesh`), remove those triangles from the static `SkinnedMesh` index buffer so there is zero z-fighting, and pass the patch to `world.addAnimatedBody(...)`.
-- **Ramp `vertexStiffnessScale` at the patch border**: use `1.0` across the soft interior and ramp smoothly (`2.5× -> 8× -> 28× -> 120×`) over 3 topological rings to the boundary so the deformable patch stitches seamlessly into the surrounding static `SkinnedMesh`.
-- **Choose `regularization: 'membrane'` (recommended)**: recomputes per-triangle animated rest shapes (`animBodyRestShape.wgsl`) every substep from the interpolated targets so skin stretches smoothly across indentations without stiffening during character bends.
-- **Anchor garments with `world.addSurfaceAttachment(...)`**: pins or tethers cloth vertices directly to barycentric points + local normal offsets on `AnimatedBody` triangles on GPU (`surfaceAttachments.wgsl`), tracking skin yield automatically without CPU readbacks.
-- **Update targets once per frame**: call `animBody.setTargetPositions(targets, { teleport })` once per render frame — `kinematicInterpolation: true` interpolates targets smoothly across all substeps inside 1 `GPUCommandEncoder`.
+- **Extract a clean manifold patch** of the character's skinned mesh where indentation occurs (e.g., full torso from hips through upper bust), weld seams (`weldSurfaceMesh`), remove those triangles from the static `SkinnedMesh` index buffer so there is zero z-fighting, and pass the patch to `world.addAnimatedBody(...)`.
+- **Pin open seam rings via `pinnedVertices` (never use extreme `120×` `vertexStiffnessScale`):** Lock the exact open boundary rings (`borderDist === 0`) with `pinnedVertices` and update them with `animBody.setPinTargets(boundaryVerts, boundaryTargets)` alongside `setTargetPositions(targets)`. Because `nnReduce` masks pinned vertices out of `group_rms`, seams remain `0.000 mm` watertight without crushing interior soft-tissue compliance. Keep interior `vertexStiffnessScale` well-conditioned (`~0.78×` across the waist/flanks up to `~2.2×` on ring 1).
+- **Balance body compliance against cloth tension:** For unmistakable anatomical indentation (`8–30 mm`), keep soft-tissue stiffness softer than the garment's membrane tension (e.g. `targetStiffness: 18–35 N/m`, `membraneStiffness: 28–50 N/m` against woven cloth `triKe: 60–110 N/m, triKa: 120–220 N/m`, and use a separate `solverGroup` for the body vs garment). `setTargetStiffness()` runs an O(1) GPU range mass-scale dispatch with zero topology rebuild.
+- **Choose `regularization: 'membrane'` (recommended):** Recomputes per-triangle animated rest shapes (`animBodyRestShape.wgsl`) whenever targets or regularization change so skin stretches smoothly across indentations without stiffening during character bends.
+- **Anchor garments with `world.addSurfaceAttachment(...)`:** Tethers cloth vertices to barycentric points + local normal offsets on `AnimatedBody` triangles on GPU (`surfaceAttachments.wgsl`) with **relative-velocity damping** against the moving surface target, tracking skin yield automatically without CPU readbacks or world-space drag.
+- **Update targets once per frame:** Call `animBody.setTargetPositions(targets, { teleport })` (and `setPinTargets` for pinned seam rings) once per render frame — `kinematicInterpolation: true` interpolates targets smoothly across all substeps inside 1 `GPUCommandEncoder` (including inside `ThreeSyncGroup.advanceAndSync()`).
 
 ---
 

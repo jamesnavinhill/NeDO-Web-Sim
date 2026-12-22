@@ -1,157 +1,211 @@
 /**
- * Contour — Deformable Animated Character Body showcase (`v0.7.0` headline feature).
+ * Contour — Interactive Fitted Garment & Soft-Tissue Body Deformation Studio.
  *
- * A pre-cinched burgundy couture obi-corset & flowing hip sash co-simulated with a
- * yielding animated dancer torso (`world.addAnimatedBody` + `world.addSurfaceAttachment`).
- * Clothing genuinely deforms the character's animated surface in return, with live A/B
- * Deformable vs Rigid toggle, real-time GPU TSL indentation heatmap, and interactive grab.
+ * Showcases `nedo-web-sim` v0.7.0's deformable character body (`addAnimatedBody`),
+ * live surface attachments (`addSurfaceAttachment`), O(1) GPU stiffness updates
+ * (`setTargetStiffness`), and two-way cloth ↔ body contact + DAT:
+ *
+ *   - Reuses ONLY `dancer-model.glb` as the sculpted human figure, posed calmly in
+ *     a sunlit architectural fitting studio.
+ *   - Exact ray-fitted tailored bodice (and optional high-compression waist corset)
+ *     built directly onto the figure's live deformable torso contour.
+ *   - Direct pointer grabbing & pulling of a natural handful of fitted cloth
+ *     visibly wraps, cinches, and indents the character's soft-tissue torso mesh
+ *     in real time, rebounding elastically on release.
  */
 import * as THREE from 'three/webgpu';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
   createWorld,
+  type AnimatedBody,
+  type AnimatedBodyMetrics,
   type AnimatedBodyRegularization,
+  type BodyReadbackStream,
+  type ClothBody,
   type GrabHandle,
+  type SurfaceAttachmentHandle,
+  type World,
 } from '../../src/index.ts';
 import {
   createThreeBinding,
   createThreeSyncGroup,
-  getWebGPUDevice,
+  type ThreeBinding,
 } from '../../src/three/index.ts';
-import { createStudioEnvironment, PLATFORM_TOP_Y } from '../dancer/studio.ts';
-import { DANCE_CLIPS, loadDancer } from '../dancer/dancer.ts';
-import { extractDeformableTorso } from './torsoExtractor.ts';
-import { createCoutureCorset } from './corsetGeometry.ts';
+import { createFittingRoom } from './fittingRoom.ts';
+import { loadFittingFigure, type FittingFigure } from './figureMesh.ts';
+import {
+  buildFittedGarment,
+  type FittedGarmentData,
+  type GarmentStyle,
+} from './garmentBuilder.ts';
 
-const HERO_FOV = 34;
-const MAX_PIXEL_BUDGET = 3_800_000;
-const FIXED_DT = 1 / 180;
-const RIGID_STIFFNESS = 1_000_000;
+type InspectionView = 'studio' | 'sheer' | 'indent';
 
-function computeSafeDPR(width: number, height: number): number {
-  const baseDpr = Math.min(window.devicePixelRatio || 1, 1.5);
-  const pixels = width * height * baseDpr * baseDpr;
-  if (pixels <= MAX_PIXEL_BUDGET || width <= 0 || height <= 0) return baseDpr;
-  return Math.max(1.0, Math.sqrt(MAX_PIXEL_BUDGET / (width * height)));
+const FIXED_DT = 1 / 150;
+const RIGID_STIFFNESS = 18000;
+const DEFORMABLE_MEMBRANE_STIFFNESS = 34;
+const ATTACHMENT_STIFFNESS = 46;
+const ATTACHMENT_DAMPING = 0.95;
+
+const GRAB_STIFFNESS = 280;
+const GRAB_MAX_FORCE = 28;
+const GRAB_DAMPING = 2.2;
+const GRAB_RADIUS_M = 0.072;
+const GRAB_MAX_PULL_M = 0.36;
+
+const panelMsg = document.getElementById('panel-msg') as HTMLParagraphElement;
+const statsEl = document.getElementById('stats') as HTMLDivElement;
+const statusEl = document.getElementById('status') as HTMLSpanElement;
+const veilEl = document.getElementById('veil') as HTMLDivElement;
+const hintEl = document.getElementById('hint') as HTMLDivElement;
+const mMaxEl = document.getElementById('m-max') as HTMLElement;
+const mVertsEl = document.getElementById('m-verts') as HTMLElement;
+
+const modeDeformBtn = document.getElementById('mode-deform') as HTMLButtonElement;
+const modeRigidBtn = document.getElementById('mode-rigid') as HTMLButtonElement;
+const viewBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('.view-btn'));
+const styleBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('.style-btn'));
+const regBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('.reg-btn'));
+const skinStiffInput = document.getElementById('skin-stiff') as HTMLInputElement;
+const stiffOut = document.getElementById('stiff-out') as HTMLOutputElement;
+const clothTensionInput = document.getElementById('cloth-tension') as HTMLInputElement;
+const tensionOut = document.getElementById('tension-out') as HTMLOutputElement;
+const pullBtn = document.getElementById('pull-btn') as HTMLButtonElement;
+const pauseBtn = document.getElementById('pause-btn') as HTMLButtonElement;
+const resetBtn = document.getElementById('reset-btn') as HTMLButtonElement;
+
+let statusTimer = 0;
+function flashStatus(msg: string): void {
+  statusEl.textContent = msg;
+  statusEl.classList.add('show');
+  window.clearTimeout(statusTimer);
+  statusTimer = window.setTimeout(() => statusEl.classList.remove('show'), 2200);
 }
 
-async function init(): Promise<void> {
-  const veil = document.getElementById('veil') as HTMLDivElement;
-  const panelMsg = document.getElementById('panel-msg') as HTMLParagraphElement;
-  const statusEl = document.getElementById('status') as HTMLSpanElement;
-  const statsEl = document.getElementById('stats') as HTMLDivElement;
-  const maxIndentEl = document.getElementById('m-max') as HTMLElement;
-  const meanIndentEl = document.getElementById('m-mean') as HTMLElement;
+function showFatalError(message: string): void {
+  panelMsg.hidden = false;
+  panelMsg.textContent = message;
+  veilEl.classList.add('gone');
+}
 
-  const modeDeformBtn = document.getElementById('mode-deform') as HTMLButtonElement;
-  const modeRigidBtn = document.getElementById('mode-rigid') as HTMLButtonElement;
-  const viewStudioBtn = document.getElementById('view-studio') as HTMLButtonElement;
-  const viewHeatBtn = document.getElementById('view-heat') as HTMLButtonElement;
-  const skinStiffInput = document.getElementById('skin-stiff') as HTMLInputElement;
-  const stiffOut = document.getElementById('stiff-out') as HTMLOutputElement;
-  const beltTensionInput = document.getElementById('belt-tension') as HTMLInputElement;
-  const tensionOut = document.getElementById('tension-out') as HTMLOutputElement;
-  const regButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.reg-btn'));
-  const danceButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.dance-btn'));
-  const camWaistBtn = document.getElementById('cam-waist') as HTMLButtonElement;
-  const camFullBtn = document.getElementById('cam-full') as HTMLButtonElement;
-  const resetBtn = document.getElementById('reset') as HTMLButtonElement;
-  const pauseBtn = document.getElementById('pause') as HTMLButtonElement;
+interface ActiveHandfulGrab {
+  readonly centerVertex: number;
+  readonly handles: GrabHandle[];
+  readonly offsets: Float32Array; // [count * 3]
+  readonly originWorld: THREE.Vector3;
+  readonly targetWorld: THREE.Vector3;
+  readonly dragPlane: THREE.Plane;
+  readonly isAutoDemo: boolean;
+}
 
-  const setStatus = (text: string) => {
-    statusEl.textContent = text;
-    statusEl.classList.toggle('show', text.length > 0);
-  };
+/** Fast ray-triangle test against live garment positions (zero allocations per triangle). */
+function pickGarmentTriangle(
+  rayOrigin: THREE.Vector3,
+  rayDir: THREE.Vector3,
+  positions: Float32Array,
+  triangles: Uint32Array,
+  outHit: THREE.Vector3,
+): { vertexIndex: number; t: number } | null {
+  const ox = rayOrigin.x, oy = rayOrigin.y, oz = rayOrigin.z;
+  const dx = rayDir.x, dy = rayDir.y, dz = rayDir.z;
+  const triCount = triangles.length / 3;
 
-  if (!navigator.gpu) {
-    veil.classList.add('gone');
-    panelMsg.hidden = false;
-    panelMsg.textContent = 'WebGPU is unavailable in this browser (try Chrome, Edge, or Safari 26+).';
+  let bestT = Infinity;
+  let bestA = -1, bestB = -1, bestC = -1;
+
+  for (let t = 0; t < triCount; t++) {
+    const a = triangles[t * 3];
+    const b = triangles[t * 3 + 1];
+    const c = triangles[t * 3 + 2];
+    const a3 = a * 3, b3 = b * 3, c3 = c * 3;
+    const ax = positions[a3], ay = positions[a3 + 1], az = positions[a3 + 2];
+    const e1x = positions[b3] - ax, e1y = positions[b3 + 1] - ay, e1z = positions[b3 + 2] - az;
+    const e2x = positions[c3] - ax, e2y = positions[c3 + 1] - ay, e2z = positions[c3 + 2] - az;
+    const px = dy * e2z - dz * e2y;
+    const py = dz * e2x - dx * e2z;
+    const pz = dx * e2y - dy * e2x;
+    const det = e1x * px + e1y * py + e1z * pz;
+    if (Math.abs(det) < 1e-10) continue;
+    const invDet = 1 / det;
+    const tx = ox - ax, ty = oy - ay, tz = oz - az;
+    const u = (tx * px + ty * py + tz * pz) * invDet;
+    if (u < 0 || u > 1) continue;
+    const qx = ty * e1z - tz * e1y;
+    const qy = tz * e1x - tx * e1z;
+    const qz = tx * e1y - ty * e1x;
+    const v = (dx * qx + dy * qy + dz * qz) * invDet;
+    if (v < 0 || u + v > 1) continue;
+    const hitT = (e2x * qx + e2y * qy + e2z * qz) * invDet;
+    if (hitT > 0.02 && hitT < bestT) {
+      bestT = hitT;
+      bestA = a;
+      bestB = b;
+      bestC = c;
+    }
+  }
+
+  if (bestA < 0) return null;
+  const hx = ox + dx * bestT;
+  const hy = oy + dy * bestT;
+  const hz = oz + dz * bestT;
+  outHit.set(hx, hy, hz);
+
+  let bestV = bestA;
+  let bestD2 = Infinity;
+  for (const v of [bestA, bestB, bestC]) {
+    const vx = positions[v * 3] - hx;
+    const vy = positions[v * 3 + 1] - hy;
+    const vz = positions[v * 3 + 2] - hz;
+    const d2 = vx * vx + vy * vy + vz * vz;
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      bestV = v;
+    }
+  }
+  return { vertexIndex: bestV, t: bestT };
+}
+
+async function boot(): Promise<void> {
+  if (!('gpu' in navigator)) {
+    showFatalError('WebGPU is required for this showcase. Try Chrome or Edge with WebGPU enabled.');
     return;
   }
 
-  const renderer = new THREE.WebGPURenderer({
-    antialias: true,
-    powerPreference: 'high-performance',
-  });
-  renderer.toneMapping = THREE.AgXToneMapping;
-  renderer.toneMappingExposure = 1.04;
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFShadowMap;
+  const room = await createFittingRoom();
+  const { renderer, scene, camera, controls, device } = room;
 
-  const initW = window.innerWidth;
-  const initH = window.innerHeight;
-  renderer.setPixelRatio(computeSafeDPR(initW, initH));
-  renderer.setSize(initW, initH);
-  document.body.appendChild(renderer.domElement);
-  await renderer.init();
-
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(HERO_FOV, initW / Math.max(1, initH), 0.08, 45);
-
-  const WAIST_CAM_POS = new THREE.Vector3(0.56, PLATFORM_TOP_Y + 1.24, 2.04);
-  const WAIST_CAM_TGT = new THREE.Vector3(0.0, PLATFORM_TOP_Y + 1.10, 0.0);
-  const FULL_CAM_POS = new THREE.Vector3(0.75, PLATFORM_TOP_Y + 1.24, 4.45);
-  const FULL_CAM_TGT = new THREE.Vector3(0.0, PLATFORM_TOP_Y + 0.88, 0.0);
-
-  camera.position.copy(WAIST_CAM_POS);
-  const controls = new OrbitControls(camera, renderer.domElement);
-  controls.target.copy(WAIST_CAM_TGT);
-  controls.enableDamping = true;
-  controls.dampingFactor = 0.06;
-  controls.enablePan = true;
-  controls.minDistance = 0.72;
-  controls.maxDistance = 6.8;
-  controls.minPolarAngle = 0.14;
-  controls.maxPolarAngle = Math.PI * 0.492;
-  controls.update();
-
-  setStatus('Loading dancer & studio…');
-  const studio = createStudioEnvironment(scene, renderer);
-  const dancer = await loadDancer(scene);
-  const torsoRig = extractDeformableTorso(dancer, scene);
-  const corset = createCoutureCorset(torsoRig, scene);
-
-  setStatus('Initializing NeDO WebGPU solver…');
-  const sharedDevice = getWebGPUDevice(renderer);
   const gpuErrors: string[] = [];
-  const onUncapturedError = (e: Event) => {
-    const err = (e as GPUUncapturedErrorEvent).error;
-    gpuErrors.push(err?.message ?? String(err));
+  device.onuncapturederror = (ev) => {
+    gpuErrors.push(ev.error.message);
   };
-  if (sharedDevice) {
-    sharedDevice.addEventListener('uncapturederror', onUncapturedError);
+
+  let figure: FittingFigure;
+  try {
+    figure = await loadFittingFigure(scene);
+  } catch (err) {
+    showFatalError(`Failed to load figure model: ${(err as Error).message}`);
+    return;
   }
 
-  let skinStiffness = 180;
-  let beltTriKe = 5500;
-  let deformableMode = true;
-  let regMode: AnimatedBodyRegularization = 'membrane';
-  let heatmapOn = false;
-  let stillPose = false;
-
-  const world = await createWorld({
-    device: sharedDevice ?? undefined,
+  const world: World = await createWorld({
     backend: 'webgpu',
+    device,
     precision: 'auto',
     gravity: [0, -9.81, 0],
     fixedDt: FIXED_DT,
-    solverIterations: 6,
+    maxSubsteps: 3,
     kinematicInterpolation: true,
-    preloadPipelines: ['cloth', 'selfContact', 'animatedBody'],
+    solverIterations: 6,
+    initialization: 'inertial',
     contact: {
-      dat: true,
-      datGamma: 0.85,
       selfContact: true,
-      refreshMode: 'dat-exact',
-      queryRadius: 0.014,
+      dat: true,
       clothContactRadius: 0.0025,
       clothContactStiffness: 1800,
-      bodyContactRadius: 0.004,
-      bodyContactStiffness: 6000,
-      frictionEps: 0.015,
-      filterRings: 1,
+      bodyContactRadius: 0.0045,
+      bodyContactStiffness: 3000,
+      queryRadius: 0.016,
+      vtPairCapacity: 131_072,
+      eePairCapacity: 131_072,
     },
   });
 
@@ -160,500 +214,795 @@ async function init(): Promise<void> {
     nanEvents++;
   });
 
-  // 1. Deformable animated character torso (yielding skin!)
-  const animBody = world.addAnimatedBody({
-    positions: torsoRig.initialPositions,
-    triangles: torsoRig.triangles,
-    targetStiffness: skinStiffness,
-    vertexStiffnessScale: torsoRig.vertexStiffnessScale,
-    membraneStiffness: 650,
-    regularization: regMode,
-    friction: 0.65,
-    contactRadius: 0.004,
-    selfContact: false,
-    label: 'dancer-torso',
-  });
-
-  // 2. Pre-cinched couture corset belt + trailing sash (cloth co-simulated with deformable torso!)
-  const corsetBody = world.addCloth({
-    positions: corset.restPositions,
-    triangles: corset.triangles,
-    material: {
-      density: 0.24,
-      triKe: beltTriKe,
-      triKa: beltTriKe * 1.4,
-      edgeKe: 6e-4,
-      dampingRate: 2.8,
-      strainDamping: 0.003,
-      friction: 0.65,
-      clothFriction: 0.45,
-      contactRadius: 0.0025,
-    },
-    selfContact: true,
-    label: 'couture-corset',
-  });
-  // Place corset at penetration-free +7 mm initial clearance while retaining pre-cinched rest shape
-  corsetBody.reset(corset.initialPositions);
-
-  // 3. Live surface attachments anchoring the corset waist seam onto the deformable torso
-  for (const att of corset.attachments) {
-    world.addSurfaceAttachment({
-      body: corsetBody,
-      vertexIndex: att.clothVertexIndex,
-      surfaceBody: animBody,
-      triangleIndex: att.triangleIndex,
-      barycentric: att.barycentric,
-      localOffset: att.localOffset,
-      stiffness: 900,
-      damping: 8,
+  // Protective static capsules for static upper thighs & neck/head outside the deformable torso patch
+  for (const g of figure.guardColliders) {
+    world.addCollider({
+      type: 'capsule',
+      a: g.a,
+      b: g.b,
+      radius: g.radius,
+      friction: 0.35,
     });
   }
+
+  // State
+  let deformableEnabled = true;
+  let currentView: InspectionView = 'studio';
+  let currentStyle: GarmentStyle = 'bodice';
+  let currentReg: AnimatedBodyRegularization = 'membrane';
+  let userTissueFirmness = Number(skinStiffInput.value);
+  let userFabricTension = Number(clothTensionInput.value);
+  let paused = false;
+  let breathTime = 0;
+  const breathEnabled = true;
+
+  // Deformable character torso (AnimatedBody, group 0, open top/bottom seams pinned watertightly!)
+  const torsoBody: AnimatedBody = world.addAnimatedBody({
+    positions: figure.initialPositions,
+    triangles: figure.triangles,
+    targetStiffness: userTissueFirmness,
+    membraneStiffness: DEFORMABLE_MEMBRANE_STIFFNESS,
+    regularization: currentReg,
+    vertexStiffnessScale: figure.vertexStiffnessScale,
+    pinnedVertices: figure.boundaryVertices,
+    friction: 0.48,
+    contactRadius: 0.0045,
+    selfContact: false,
+    solverGroup: 0,
+    label: 'deformable-torso',
+  });
 
   const torsoBinding = createThreeBinding({
-    renderer,
     world,
-    body: animBody,
-    mesh: torsoRig.mesh,
+    body: torsoBody,
+    mesh: figure.torsoMesh,
+    renderer,
     syncNormals: true,
-    disableFrustumCulling: true,
-  });
-  const corsetBinding = createThreeBinding({
-    renderer,
-    world,
-    body: corsetBody,
-    mesh: corset.mesh,
-    syncNormals: true,
-    disableFrustumCulling: true,
-  });
-  const syncGroup = createThreeSyncGroup({
-    renderer,
-    world,
-    bindings: [torsoBinding, corsetBinding],
   });
 
-  // Compile Three.js WebGPU render pipelines before preroll so vertex GPUBuffers exist
-  setStatus('Compiling WebGPU pipelines…');
-  await renderer.compileAsync(scene, camera);
-  renderer.render(scene, camera);
+  const torsoStream = torsoBody.createReadbackStream({ ringSize: 3 });
+  const liveTorsoPos = new Float32Array(figure.initialPositions);
+  const torsoTargetScratch = new Float32Array(figure.initialPositions);
+  const boundaryTargetScratch = new Float32Array(figure.boundaryVertices.length * 3);
 
-  // Reusable zero-alloc target position buffer for per-frame LBS skin evaluation
-  const liveTargets = new Float32Array(torsoRig.initialPositions.length);
-  torsoRig.evaluateTargets(liveTargets);
+  // Active garment state (swappable cleanly between Fitted Bodice and Waist Corset)
+  let garmentData: FittedGarmentData | null = null;
+  let garmentBody: ClothBody | null = null;
+  let garmentBinding: ThreeBinding | null = null;
+  let garmentStream: BodyReadbackStream | null = null;
+  let liveGarmentPos = new Float32Array(0);
+  let attachments: SurfaceAttachmentHandle[] = [];
+  let syncGroup = createThreeSyncGroup({ world, renderer, bindings: [torsoBinding] });
 
-  const runPreroll = async (substeps = 60): Promise<void> => {
-    setStatus('Cinching corset onto yielding torso…');
-    torsoRig.evaluateTargets(liveTargets);
-    animBody.setTargetPositions(liveTargets, { teleport: true });
-    for (let s = 0; s < substeps; s += 6) {
-      syncGroup.stepAndSync(Math.min(6, substeps - s));
-    }
-    if (sharedDevice) await sharedDevice.queue.onSubmittedWorkDone();
-    setStatus('');
-  };
-
-  // Optional query params (?heatmap=1, ?mode=rigid, ?dance=still, ?cam=full)
-  const params = new URLSearchParams(window.location.search);
-  if (params.get('heatmap') === '1') {
-    heatmapOn = true;
-    torsoRig.heatmapMixUniform.value = 1.0;
-    corset.setTranslucent(true);
-    viewHeatBtn.classList.add('on');
-    viewStudioBtn.classList.remove('on');
-  }
-  if (params.get('mode') === 'rigid') {
-    deformableMode = false;
-    animBody.setTargetStiffness(RIGID_STIFFNESS);
-    modeRigidBtn.classList.add('on');
-    modeDeformBtn.classList.remove('on');
-  }
-  if (params.get('cam') === 'full') {
-    camera.position.copy(FULL_CAM_POS);
-    controls.target.copy(FULL_CAM_TGT);
-    controls.update();
-    camFullBtn.classList.add('on');
-    camWaistBtn.classList.remove('on');
-  }
-  const reqDance = params.get('dance');
-  if (reqDance === 'still') {
-    stillPose = true;
-    for (const btn of danceButtons) btn.classList.toggle('on', btn.dataset.dance === 'still');
-  } else if (reqDance && DANCE_CLIPS.some((c) => c.id === reqDance) && reqDance !== dancer.activeDanceId) {
-    dancer.switchDance(reqDance, 0.0);
-    for (const btn of danceButtons) btn.classList.toggle('on', btn.dataset.dance === reqDance);
-  }
-
-  await runPreroll(60);
-  renderer.render(scene, camera);
-  veil.classList.add('gone');
-
-  // ── Interactive Controls ──────────────────────────────────────────────────
-
-  let paused = false;
-  let resetting = false;
-  let disposed = false;
-
-  const setDeformable = (enabled: boolean) => {
-    deformableMode = enabled;
-    modeDeformBtn.classList.toggle('on', enabled);
-    modeRigidBtn.classList.toggle('on', !enabled);
-    animBody.setTargetStiffness(enabled ? skinStiffness : RIGID_STIFFNESS);
-  };
-  modeDeformBtn.addEventListener('click', () => setDeformable(true));
-  modeRigidBtn.addEventListener('click', () => setDeformable(false));
-
-  const setHeatmap = (enabled: boolean) => {
-    heatmapOn = enabled;
-    torsoRig.heatmapMixUniform.value = enabled ? 1.0 : 0.0;
-    corset.setTranslucent(enabled);
-    viewHeatBtn.classList.toggle('on', enabled);
-    viewStudioBtn.classList.toggle('on', !enabled);
-  };
-  viewStudioBtn.addEventListener('click', () => setHeatmap(false));
-  viewHeatBtn.addEventListener('click', () => setHeatmap(true));
-
-  skinStiffInput.addEventListener('input', () => {
-    skinStiffness = Number(skinStiffInput.value);
-    stiffOut.textContent = `${skinStiffness} N/m`;
-    if (deformableMode) {
-      animBody.setTargetStiffness(skinStiffness);
-    }
+  // 3D tactile grab indicator (hover ring + active anchor dot + tether line)
+  const hoverRingGeo = new THREE.RingGeometry(0.011, 0.0155, 28);
+  const hoverRingMat = new THREE.MeshBasicMaterial({
+    color: 0xd47a32,
+    transparent: true,
+    opacity: 0.72,
+    side: THREE.DoubleSide,
+    depthTest: false,
   });
+  const hoverRing = new THREE.Mesh(hoverRingGeo, hoverRingMat);
+  hoverRing.visible = false;
+  hoverRing.renderOrder = 10;
+  scene.add(hoverRing);
 
-  beltTensionInput.addEventListener('input', () => {
-    beltTriKe = Number(beltTensionInput.value);
-    tensionOut.textContent = `${beltTriKe} N/m`;
-    corsetBody.setMaterial({ triKe: beltTriKe, triKa: beltTriKe * 1.4 });
+  const anchorDotGeo = new THREE.RingGeometry(0.011, 0.016, 28);
+  const anchorDotMat = new THREE.MeshBasicMaterial({
+    color: 0xc95d28,
+    side: THREE.DoubleSide,
+    depthTest: false,
   });
+  const anchorDot = new THREE.Mesh(anchorDotGeo, anchorDotMat);
+  anchorDot.visible = false;
+  anchorDot.renderOrder = 11;
+  scene.add(anchorDot);
 
-  const setRegularization = (mode: AnimatedBodyRegularization) => {
-    regMode = mode;
-    animBody.setRegularization(mode);
-    for (const btn of regButtons) {
-      btn.classList.toggle('on', btn.dataset.reg === mode);
-    }
-  };
-  for (const btn of regButtons) {
-    btn.addEventListener('click', () => {
-      const m = btn.dataset.reg as AnimatedBodyRegularization | undefined;
-      if (m) setRegularization(m);
-    });
-  }
-
-  const selectDance = (id: string) => {
-    if (resetting) return;
-    if (id === 'still') {
-      stillPose = true;
-    } else {
-      stillPose = false;
-      dancer.switchDance(id, 0.85);
-    }
-    for (const btn of danceButtons) {
-      btn.classList.toggle('on', btn.dataset.dance === id);
-    }
-  };
-  for (const btn of danceButtons) {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.dance;
-      if (id) selectDance(id);
-    });
-  }
-
-  // Smooth camera preset transitions
-  let camAnimT = 1;
-  const camFromPos = new THREE.Vector3();
-  const camToPos = new THREE.Vector3();
-  const camFromTgt = new THREE.Vector3();
-  const camToTgt = new THREE.Vector3();
-
-  const moveCameraTo = (pos: THREE.Vector3, tgt: THREE.Vector3, preset: 'waist' | 'full') => {
-    camFromPos.copy(camera.position);
-    camToPos.copy(pos);
-    camFromTgt.copy(controls.target);
-    camToTgt.copy(tgt);
-    camAnimT = 0;
-    camWaistBtn.classList.toggle('on', preset === 'waist');
-    camFullBtn.classList.toggle('on', preset === 'full');
-  };
-  camWaistBtn.addEventListener('click', () => moveCameraTo(WAIST_CAM_POS, WAIST_CAM_TGT, 'waist'));
-  camFullBtn.addEventListener('click', () => moveCameraTo(FULL_CAM_POS, FULL_CAM_TGT, 'full'));
-
-  pauseBtn.addEventListener('click', () => {
-    paused = !paused;
-    pauseBtn.classList.toggle('on', paused);
-    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+  const targetDotGeo = new THREE.RingGeometry(0.008, 0.0115, 24);
+  const targetDotMat = new THREE.MeshBasicMaterial({
+    color: 0x27445d,
+    transparent: true,
+    opacity: 0.72,
+    side: THREE.DoubleSide,
+    depthTest: false,
   });
+  const targetDot = new THREE.Mesh(targetDotGeo, targetDotMat);
+  targetDot.visible = false;
+  targetDot.renderOrder = 11;
+  scene.add(targetDot);
 
-  const performReset = async (): Promise<void> => {
-    if (resetting || disposed) return;
-    resetting = true;
-    try {
-      releaseGrab();
-      dancer.resetActiveDanceToStart();
-      torsoRig.evaluateTargets(liveTargets);
-      animBody.reset(liveTargets);
-      animBody.setTargetPositions(liveTargets, { teleport: true });
-      corsetBody.reset(corset.initialPositions);
-      await runPreroll(60);
-      if (!disposed) renderer.render(scene, camera);
-    } finally {
-      resetting = false;
-    }
-  };
-  resetBtn.addEventListener('click', () => {
-    void performReset();
+  const tetherPositions = new Float32Array(6);
+  const tetherGeo = new THREE.BufferGeometry();
+  tetherGeo.setAttribute('position', new THREE.BufferAttribute(tetherPositions, 3));
+  const tetherMat = new THREE.LineBasicMaterial({
+    color: 0xc95d28,
+    transparent: true,
+    opacity: 0.85,
+    depthTest: false,
   });
+  const tetherLine = new THREE.Line(tetherGeo, tetherMat);
+  tetherLine.visible = false;
+  tetherLine.renderOrder = 10;
+  scene.add(tetherLine);
 
-  // ── Interactive Pointer Grab on Corset & Sash ──────────────────────────────
-  const raycaster = new THREE.Raycaster();
-  const ndc = new THREE.Vector2();
-  const grabPlane = new THREE.Plane();
-  const grabHit = new THREE.Vector3();
-  const camDir = new THREE.Vector3();
-  let activeGrab: GrabHandle | null = null;
-  let cachedCorsetPos = new Float32Array(corset.initialPositions);
+  let activeGrab: ActiveHandfulGrab | null = null;
+  let autoDemoActive = false;
+  let autoDemoElapsed = 0;
+  const autoDemoDuration = 2.75;
+  const autoDemoDir = new THREE.Vector3(0.76, -0.06, 0.65).normalize();
 
-  const releaseGrab = () => {
+  function releaseGrab(): void {
     if (activeGrab) {
-      activeGrab.release();
+      for (let i = 0; i < activeGrab.handles.length; i++) {
+        activeGrab.handles[i].release();
+      }
       activeGrab = null;
     }
-    controls.enabled = true;
+    autoDemoActive = false;
     document.body.classList.remove('grabbing');
-  };
+    anchorDot.visible = false;
+    targetDot.visible = false;
+    tetherLine.visible = false;
+    controls.enabled = true;
+  }
 
-  const dom = renderer.domElement;
-  const onPointerDown = (e: PointerEvent) => {
-    if (e.button !== 0 || disposed || resetting) return;
-    const rect = dom.getBoundingClientRect();
-    ndc.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
-    raycaster.setFromCamera(ndc, camera);
-
-    // Quick CPU nearest-ray-vertex pick against cached corset snapshot
-    const orig = raycaster.ray.origin;
-    const dir = raycaster.ray.direction;
-    let bestV = -1;
-    let bestRayDistSq = 0.045 * 0.045;
-    let bestT = Infinity;
-    const nV = cachedCorsetPos.length / 3;
-    for (let i = 0; i < nV; i++) {
-      const vx = cachedCorsetPos[i * 3];
-      const vy = cachedCorsetPos[i * 3 + 1];
-      const vz = cachedCorsetPos[i * 3 + 2];
-      const dx = vx - orig.x;
-      const dy = vy - orig.y;
-      const dz = vz - orig.z;
-      const t = dx * dir.x + dy * dir.y + dz * dir.z;
-      if (t <= 0) continue;
-      const px = orig.x + dir.x * t - vx;
-      const py = orig.y + dir.y * t - vy;
-      const pz = orig.z + dir.z * t - vz;
-      const dSq = px * px + py * py + pz * pz;
-      if (dSq < bestRayDistSq && t < bestT) {
-        bestRayDistSq = dSq;
-        bestT = t;
-        bestV = i;
-      }
-    }
-    if (bestV < 0) return;
-
-    const gx = cachedCorsetPos[bestV * 3];
-    const gy = cachedCorsetPos[bestV * 3 + 1];
-    const gz = cachedCorsetPos[bestV * 3 + 2];
-    camera.getWorldDirection(camDir);
-    grabPlane.setFromNormalAndCoplanarPoint(camDir, grabHit.set(gx, gy, gz));
-    activeGrab = corsetBody.grab(bestV, [gx, gy, gz], {
-      radius: 0.055,
-      stiffness: 420,
-      maxForce: 35,
-      damping: 6,
-    });
-    controls.enabled = false;
-    document.body.classList.add('grabbing');
-    dom.setPointerCapture(e.pointerId);
-  };
-
-  const onPointerMove = (e: PointerEvent) => {
-    if (!activeGrab) return;
-    const rect = dom.getBoundingClientRect();
-    ndc.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
-    raycaster.setFromCamera(ndc, camera);
-    if (raycaster.ray.intersectPlane(grabPlane, grabHit)) {
-      activeGrab.setTarget([grabHit.x, grabHit.y, grabHit.z]);
-    }
-  };
-
-  dom.addEventListener('pointerdown', onPointerDown);
-  dom.addEventListener('pointermove', onPointerMove);
-  dom.addEventListener('pointerup', releaseGrab);
-  dom.addEventListener('pointercancel', releaseGrab);
-
-  // ── Resize & Dispose Lifecycle ────────────────────────────────────────────
-  const onResize = () => {
-    if (disposed) return;
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    if (w <= 0 || h <= 0) return;
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
-    renderer.setPixelRatio(computeSafeDPR(w, h));
-    renderer.setSize(w, h);
-  };
-  window.addEventListener('resize', onResize);
-
-  const disposeAll = () => {
-    if (disposed) return;
-    disposed = true;
+  function startHandfulGrab(
+    centerVertex: number,
+    hitWorld: THREE.Vector3,
+    isAutoDemo: boolean,
+  ): void {
+    if (!garmentBody || !garmentData) return;
     releaseGrab();
-    window.removeEventListener('resize', onResize);
-    window.removeEventListener('pagehide', disposeAll);
-    sharedDevice?.removeEventListener('uncapturederror', onUncapturedError);
-    dom.removeEventListener('pointerdown', onPointerDown);
-    dom.removeEventListener('pointermove', onPointerMove);
-    dom.removeEventListener('pointerup', releaseGrab);
-    dom.removeEventListener('pointercancel', releaseGrab);
-    renderer.setAnimationLoop(null);
-    syncGroup.dispose();
-    world.dispose();
-    corset.dispose();
-    torsoRig.dispose();
-    dancer.dispose();
-    controls.dispose();
-    studio.dispose();
-    renderer.dispose();
-  };
 
-  // ── Simulation Step Helper ────────────────────────────────────────────────
-  let accumSec = 0;
-  const stepFrame = (frameDt: number) => {
-    if (!stillPose) {
-      dancer.stepAnimation(frameDt);
-    }
-    torsoRig.evaluateTargets(liveTargets);
-    animBody.setTargetPositions(liveTargets);
-    accumSec += frameDt;
-    const maxStep = 6 * FIXED_DT;
-    if (accumSec > maxStep) accumSec = maxStep;
-    const nSub = Math.floor(accumSec / FIXED_DT);
-    if (nSub > 0) {
-      accumSec -= nSub * FIXED_DT;
-      syncGroup.stepAndSync(nSub);
-    }
-  };
+    // Collect a wide, natural palm-sized handful (up to 16 vertices within GRAB_RADIUS_M)
+    // with smooth radial falloff so pulling wraps tension across the torso with zero pointy tenting!
+    const cx = liveGarmentPos[centerVertex * 3];
+    const cy = liveGarmentPos[centerVertex * 3 + 1];
+    const cz = liveGarmentPos[centerVertex * 3 + 2];
+    const r2Max = GRAB_RADIUS_M * GRAB_RADIUS_M;
 
-  // ── Structured Test & Inspection Hook ────────────────────────────────────
-  (window as unknown as { __contour: unknown }).__contour = {
-    ready: true,
-    get simTime() { return world.simTime; },
-    get stepCount() { return world.stepCount; },
-    get gpuErrors() { return gpuErrors.slice(); },
-    get nanEvents() { return nanEvents; },
-    get deformableMode() { return deformableMode; },
-    get heatmapOn() { return heatmapOn; },
-    get torsoVertCount() { return animBody.vertexCount; },
-    get corsetVertCount() { return corsetBody.vertexCount; },
-    bindingModes: () => [torsoBinding.mode, corsetBinding.mode],
-    setDeformable,
-    setHeatmap,
-    setRegularization,
-    setSkinStiffness: (k: number) => {
-      skinStiffness = k;
-      skinStiffInput.value = String(k);
-      stiffOut.textContent = `${k} N/m`;
-      if (deformableMode) animBody.setTargetStiffness(k);
-    },
-    setBeltTension: (k: number) => {
-      beltTriKe = k;
-      beltTensionInput.value = String(k);
-      tensionOut.textContent = `${k} N/m`;
-      corsetBody.setMaterial({ triKe: k, triKa: k * 1.4 });
-    },
-    selectDance,
-    setPaused: (p: boolean) => {
-      paused = p;
-      pauseBtn.classList.toggle('on', paused);
-      pauseBtn.textContent = paused ? 'Resume' : 'Pause';
-    },
-    stepFixed: async (substeps: number) => {
-      for (let s = 0; s < substeps; s += 3) {
-        const batch = Math.min(3, substeps - s);
-        if (!stillPose) dancer.stepAnimation(batch * FIXED_DT);
-        torsoRig.evaluateTargets(liveTargets);
-        animBody.setTargetPositions(liveTargets);
-        syncGroup.stepAndSync(batch);
+    const visited = new Set<number>([centerVertex]);
+    const queue = [centerVertex];
+    const picked: Array<{ v: number; d2: number }> = [{ v: centerVertex, d2: 0 }];
+    for (let head = 0; head < queue.length && picked.length < 48; head++) {
+      const u = queue[head];
+      const nbs = garmentData.neighbors[u];
+      for (let k = 0; k < nbs.length; k++) {
+        const nb = nbs[k];
+        if (visited.has(nb)) continue;
+        visited.add(nb);
+        const dx = liveGarmentPos[nb * 3] - cx;
+        const dy = liveGarmentPos[nb * 3 + 1] - cy;
+        const dz = liveGarmentPos[nb * 3 + 2] - cz;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 <= r2Max) {
+          picked.push({ v: nb, d2 });
+          queue.push(nb);
+        }
       }
-      if (sharedDevice) await sharedDevice.queue.onSubmittedWorkDone();
-    },
-    readMetrics: () => animBody.readDeformationMetrics(),
-    diagnostics: () => world.readDiagnostics(),
-    reset: () => performReset(),
-    renderNow: () => renderer.render(scene, camera),
-    cleanup: () => disposeAll(),
+    }
+    picked.sort((a, b) => a.d2 - b.d2);
+    if (picked.length > 16) picked.length = 16;
+
+    const offsets = new Float32Array(picked.length * 3);
+    const handles: GrabHandle[] = [];
+    for (let i = 0; i < picked.length; i++) {
+      const v = picked[i].v;
+      const dist = Math.sqrt(picked[i].d2);
+      const w = Math.max(0.28, Math.pow(1 - dist / (GRAB_RADIUS_M * 1.05), 1.35));
+      const vx = liveGarmentPos[v * 3];
+      const vy = liveGarmentPos[v * 3 + 1];
+      const vz = liveGarmentPos[v * 3 + 2];
+      offsets[i * 3] = vx - hitWorld.x;
+      offsets[i * 3 + 1] = vy - hitWorld.y;
+      offsets[i * 3 + 2] = vz - hitWorld.z;
+      handles.push(
+        garmentBody.grab(v, [vx, vy, vz], {
+          stiffness: GRAB_STIFFNESS * w,
+          maxForce: GRAB_MAX_FORCE * w,
+          damping: GRAB_DAMPING * w,
+        }),
+      );
+    }
+
+    const camDir = new THREE.Vector3();
+    camera.getWorldDirection(camDir);
+    const dragPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir.negate(), hitWorld);
+
+    activeGrab = {
+      centerVertex,
+      handles,
+      offsets,
+      originWorld: hitWorld.clone(),
+      targetWorld: hitWorld.clone(),
+      dragPlane,
+      isAutoDemo,
+    };
+    if (!isAutoDemo) {
+      controls.enabled = false;
+      document.body.classList.add('grabbing');
+      hintEl.classList.add('faded');
+    }
+    hoverRing.visible = false;
+    anchorDot.visible = true;
+    targetDot.visible = true;
+    tetherLine.visible = true;
+    updateGrabVisuals();
+  }
+
+  function setGrabWorldTarget(worldPt: THREE.Vector3): void {
+    if (!activeGrab) return;
+    const dx = worldPt.x - activeGrab.originWorld.x;
+    const dy = worldPt.y - activeGrab.originWorld.y;
+    const dz = worldPt.z - activeGrab.originWorld.z;
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist > GRAB_MAX_PULL_M) {
+      const s = GRAB_MAX_PULL_M / dist;
+      activeGrab.targetWorld.set(
+        activeGrab.originWorld.x + dx * s,
+        activeGrab.originWorld.y + dy * s,
+        activeGrab.originWorld.z + dz * s,
+      );
+    } else {
+      activeGrab.targetWorld.copy(worldPt);
+    }
+
+    const tx = activeGrab.targetWorld.x;
+    const ty = activeGrab.targetWorld.y;
+    const tz = activeGrab.targetWorld.z;
+    for (let i = 0; i < activeGrab.handles.length; i++) {
+      activeGrab.handles[i].setTarget([
+        tx + activeGrab.offsets[i * 3],
+        ty + activeGrab.offsets[i * 3 + 1],
+        tz + activeGrab.offsets[i * 3 + 2],
+      ]);
+    }
+    updateGrabVisuals();
+  }
+
+  function updateGrabVisuals(): void {
+    if (!activeGrab || liveGarmentPos.length === 0) return;
+    const v = activeGrab.centerVertex;
+    const ax = liveGarmentPos[v * 3];
+    const ay = liveGarmentPos[v * 3 + 1];
+    const az = liveGarmentPos[v * 3 + 2];
+    anchorDot.position.set(ax, ay, az);
+    anchorDot.lookAt(camera.position);
+    targetDot.position.copy(activeGrab.targetWorld);
+    targetDot.lookAt(camera.position);
+    const sep = Math.hypot(
+      activeGrab.targetWorld.x - ax,
+      activeGrab.targetWorld.y - ay,
+      activeGrab.targetWorld.z - az,
+    );
+    targetDot.visible = sep > 0.008;
+    tetherLine.visible = sep > 0.008;
+    tetherPositions[0] = ax;
+    tetherPositions[1] = ay;
+    tetherPositions[2] = az;
+    tetherPositions[3] = activeGrab.targetWorld.x;
+    tetherPositions[4] = activeGrab.targetWorld.y;
+    tetherPositions[5] = activeGrab.targetWorld.z;
+    (tetherGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  function startPullDemo(): void {
+    if (!garmentData || !garmentBody || liveGarmentPos.length === 0) return;
+    const v = garmentData.demoGrabVertex;
+    const origin = new THREE.Vector3(
+      liveGarmentPos[v * 3],
+      liveGarmentPos[v * 3 + 1],
+      liveGarmentPos[v * 3 + 2],
+    );
+    startHandfulGrab(v, origin, true);
+    autoDemoActive = true;
+    autoDemoElapsed = 0;
+    hintEl.classList.add('faded');
+    flashStatus('Pulling fitted garment across soft torso…');
+  }
+
+  const _demoTarget = new THREE.Vector3();
+  function advanceAutoDemo(dt: number): void {
+    if (!autoDemoActive || !activeGrab || !activeGrab.isAutoDemo) return;
+    autoDemoElapsed += dt;
+    if (autoDemoElapsed >= autoDemoDuration) {
+      releaseGrab();
+      return;
+    }
+    // Smooth pull-out (0..0.95s), taut hold (0.95..2.05s), gentle ease-release (2.05..2.75s)
+    let pull = 0;
+    if (autoDemoElapsed < 0.95) {
+      const u = autoDemoElapsed / 0.95;
+      pull = u * u * (3 - 2 * u);
+    } else if (autoDemoElapsed < 2.05) {
+      pull = 1.0;
+    } else {
+      const u = (autoDemoElapsed - 2.05) / (autoDemoDuration - 2.05);
+      pull = 1 - u * u * (3 - 2 * u);
+    }
+    const dist = 0.22 * pull;
+    _demoTarget.copy(activeGrab.originWorld).addScaledVector(autoDemoDir, dist);
+    setGrabWorldTarget(_demoTarget);
+  }
+
+  function applyInspectionView(view: InspectionView): void {
+    currentView = view;
+    figure.indentMapUniform.value = view === 'indent' ? 1.0 : 0.0;
+    garmentData?.setSheer(view === 'sheer' || view === 'indent');
+    for (const btn of viewBtns) {
+      btn.classList.toggle('on', btn.dataset.view === view);
+    }
+  }
+
+  function applyDeformableMode(on: boolean): void {
+    deformableEnabled = on;
+    torsoBody.setTargetStiffness(on ? userTissueFirmness : RIGID_STIFFNESS);
+    modeDeformBtn.classList.toggle('on', on);
+    modeRigidBtn.classList.toggle('on', !on);
+  }
+
+  function mountGarment(style: GarmentStyle): void {
+    releaseGrab();
+    for (const att of attachments) att.dispose();
+    attachments = [];
+    garmentStream?.dispose();
+    garmentStream = null;
+    garmentBinding?.dispose();
+    garmentBinding = null;
+    if (garmentBody) {
+      world.removeBody(garmentBody);
+      garmentBody = null;
+    }
+    garmentData?.dispose();
+    garmentData = null;
+
+    currentStyle = style;
+    for (const btn of styleBtns) {
+      btn.classList.toggle('on', btn.dataset.style === style);
+    }
+
+    // Reset torso cleanly to base A-pose before fitting new garment
+    breathTime = 0;
+    figure.evaluatePose(0, false, torsoTargetScratch, boundaryTargetScratch);
+    torsoBody.reset(torsoTargetScratch);
+    torsoBody.setTargetPositions(torsoTargetScratch, { teleport: true });
+    torsoBody.setPinTargets(figure.boundaryVertices, boundaryTargetScratch, { teleport: true });
+
+    const data = buildFittedGarment(figure, style, scene);
+    garmentData = data;
+    data.setSheer(currentView === 'sheer' || currentView === 'indent');
+
+    const body = world.addCloth({
+      positions: data.restPositions,
+      triangles: data.triangles,
+      material: {
+        triKe: userFabricTension,
+        triKa: userFabricTension * 2.0,
+        edgeKe: 0.0022,
+        density: 0.28,
+        dampingRate: 1.4,
+        friction: 0.58,
+        clothFriction: 0.38,
+      },
+      selfContact: true,
+      solverGroup: 1,
+      label: style === 'bodice' ? 'fitted-bodice' : 'bustier-corset',
+    });
+    // Start cleanly at +6.2 mm penetration-free clearance outside the torso
+    body.reset(data.initialPositions);
+    garmentBody = body;
+
+    for (const spec of data.attachments) {
+      attachments.push(
+        world.addSurfaceAttachment({
+          body,
+          vertexIndex: spec.clothVertexIndex,
+          surfaceBody: torsoBody,
+          triangleIndex: spec.triangleIndex,
+          barycentric: spec.barycentric,
+          localOffset: spec.localOffset,
+          stiffness: ATTACHMENT_STIFFNESS,
+          damping: ATTACHMENT_DAMPING,
+        }),
+      );
+    }
+
+    garmentBinding = createThreeBinding({
+      world,
+      body,
+      mesh: data.mesh,
+      renderer,
+      syncNormals: true,
+    });
+    garmentStream = body.createReadbackStream({ ringSize: 3 });
+    liveGarmentPos = new Float32Array(data.initialPositions);
+
+    syncGroup.dispose();
+    syncGroup = createThreeSyncGroup({ world, renderer, bindings: [torsoBinding, garmentBinding] });
+
+    // Warm settle so fitted rest contour hugs the waist cleanly before first displayed frame
+    syncGroup.stepAndSync(28);
+    garmentStream.scheduleReadback();
+    torsoStream.scheduleReadback();
+  }
+
+  mountGarment('bodice');
+
+  // Pointer interaction: hover highlight + handful cloth grab vs backdrop orbit
+  const raycaster = new THREE.Raycaster();
+  const ndc = new THREE.Vector2();
+  const hitScratch = new THREE.Vector3();
+  const dragWorldScratch = new THREE.Vector3();
+
+  function setPointerNdc(e: PointerEvent): void {
+    const rect = renderer.domElement.getBoundingClientRect();
+    ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(ndc, camera);
+  }
+
+  let activePointerId = -1;
+
+  renderer.domElement.addEventListener('pointerdown', (e: PointerEvent) => {
+    if (e.button !== 0 || !garmentData || liveGarmentPos.length === 0) return;
+    setPointerNdc(e);
+    const hit = pickGarmentTriangle(
+      raycaster.ray.origin,
+      raycaster.ray.direction,
+      liveGarmentPos,
+      garmentData.triangles,
+      hitScratch,
+    );
+    if (!hit) return;
+    activePointerId = e.pointerId;
+    renderer.domElement.setPointerCapture(e.pointerId);
+    startHandfulGrab(hit.vertexIndex, hitScratch, false);
+  });
+
+  renderer.domElement.addEventListener('pointermove', (e: PointerEvent) => {
+    setPointerNdc(e);
+    if (activeGrab && !activeGrab.isAutoDemo && e.pointerId === activePointerId) {
+      if (raycaster.ray.intersectPlane(activeGrab.dragPlane, dragWorldScratch)) {
+        setGrabWorldTarget(dragWorldScratch);
+      }
+      return;
+    }
+    if (activeGrab || !garmentData || liveGarmentPos.length === 0) return;
+    const hit = pickGarmentTriangle(
+      raycaster.ray.origin,
+      raycaster.ray.direction,
+      liveGarmentPos,
+      garmentData.triangles,
+      hitScratch,
+    );
+    if (hit) {
+      document.body.classList.add('hover-garment');
+      hoverRing.visible = true;
+      hoverRing.position.copy(hitScratch);
+      hoverRing.lookAt(camera.position);
+    } else {
+      document.body.classList.remove('hover-garment');
+      hoverRing.visible = false;
+    }
+  });
+
+  const onPointerUp = (e: PointerEvent) => {
+    if (activeGrab && !activeGrab.isAutoDemo && e.pointerId === activePointerId) {
+      if (renderer.domElement.hasPointerCapture(e.pointerId)) {
+        renderer.domElement.releasePointerCapture(e.pointerId);
+      }
+      activePointerId = -1;
+      releaseGrab();
+    }
   };
+  renderer.domElement.addEventListener('pointerup', onPointerUp);
+  renderer.domElement.addEventListener('pointercancel', onPointerUp);
 
-  // ── Animation Loop + Low-Rate Non-Blocking Metrics Poll ───────────────────
-  const frameTimestamps: number[] = [];
-  let lastFpsPaint = 0;
-  let lastMetricsPoll = 0;
-  let metricsPollBusy = false;
-  let lastNow = performance.now();
+  // HUD wiring
+  modeDeformBtn.addEventListener('click', () => {
+    applyDeformableMode(true);
+    flashStatus('Soft-tissue body deformation active');
+  });
+  modeRigidBtn.addEventListener('click', () => {
+    applyDeformableMode(false);
+    flashStatus('Rigid body baseline (25,000 N/m)');
+  });
+  for (const btn of viewBtns) {
+    btn.addEventListener('click', () => {
+      const v = btn.dataset.view as InspectionView;
+      applyInspectionView(v);
+    });
+  }
+  for (const btn of styleBtns) {
+    btn.addEventListener('click', () => {
+      const s = btn.dataset.style as GarmentStyle;
+      if (s !== currentStyle) {
+        mountGarment(s);
+        flashStatus(s === 'bodice' ? 'Fitted ribbed bodice mounted' : 'Sculpted waist corset mounted');
+      }
+    });
+  }
+  skinStiffInput.addEventListener('input', () => {
+    userTissueFirmness = Number(skinStiffInput.value);
+    stiffOut.textContent = `${userTissueFirmness} N/m`;
+    if (deformableEnabled) {
+      torsoBody.setTargetStiffness(userTissueFirmness);
+    }
+  });
+  clothTensionInput.addEventListener('input', () => {
+    userFabricTension = Number(clothTensionInput.value);
+    tensionOut.textContent = `${userFabricTension} N/m`;
+    garmentBody?.setMaterial({ triKe: userFabricTension, triKa: userFabricTension * 2.0 });
+  });
+  for (const btn of regBtns) {
+    btn.addEventListener('click', () => {
+      const reg = btn.dataset.reg as AnimatedBodyRegularization;
+      currentReg = reg;
+      torsoBody.setRegularization(reg);
+      for (const b of regBtns) b.classList.toggle('on', b === btn);
+      flashStatus(`Surface regularization: ${reg}`);
+    });
+  }
+  pullBtn.addEventListener('click', () => {
+    if (paused) {
+      paused = false;
+      pauseBtn.textContent = 'Pause';
+    }
+    startPullDemo();
+  });
+  pauseBtn.addEventListener('click', () => {
+    paused = !paused;
+    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+  });
+  resetBtn.addEventListener('click', () => {
+    mountGarment(currentStyle);
+    flashStatus('Fitting reset');
+  });
 
-  renderer.setAnimationLoop(() => {
-    const now = performance.now();
-    const frameDt = Math.min(0.05, Math.max(0, (now - lastNow) / 1000));
-    lastNow = now;
+  window.addEventListener('resize', () => room.resize());
 
-    if (!paused && !resetting && frameDt > 0) {
-      stepFrame(frameDt);
+  // Live metrics from non-blocking GPU readback stream (zero main-thread stalls!)
+  function computeLiveMetricsFromArrays(): { maxMm: number; meanMm: number; indentedVerts: number } {
+    const tgt = figure.currentTargets;
+    const n = torsoBody.vertexCount;
+    let maxD = 0;
+    let sumD = 0;
+    let cnt = 0;
+    for (let i = 0; i < n; i++) {
+      const o = i * 3;
+      const d = Math.hypot(
+        liveTorsoPos[o] - tgt[o],
+        liveTorsoPos[o + 1] - tgt[o + 1],
+        liveTorsoPos[o + 2] - tgt[o + 2],
+      );
+      if (d > maxD) maxD = d;
+      sumD += d;
+      if (d > 0.001) cnt++; // >= 1.0 mm visible indentation
+    }
+    return {
+      maxMm: maxD * 1000,
+      meanMm: n > 0 ? (sumD / n) * 1000 : 0,
+      indentedVerts: cnt,
+    };
+  }
+
+  // Exact cloth-vs-torso penetration check (for automated Playwright verification)
+  async function checkPenetration(): Promise<{
+    minClearanceMm: number;
+    penetratedClothVerts: number;
+    maxBoundaryGapMm: number;
+  }> {
+    if (!garmentBody) return { minClearanceMm: 0, penetratedClothVerts: 0, maxBoundaryGapMm: 0 };
+    const [gPos, tPos] = await Promise.all([garmentBody.readPositions(), torsoBody.readPositions()]);
+    const tTris = figure.triangles;
+    const tTriCount = tTris.length / 3;
+    const gVerts = garmentBody.vertexCount;
+
+    // Precompute torso triangle centroids & outward unit normals
+    const cX = new Float32Array(tTriCount);
+    const cY = new Float32Array(tTriCount);
+    const cZ = new Float32Array(tTriCount);
+    const nX = new Float32Array(tTriCount);
+    const nY = new Float32Array(tTriCount);
+    const nZ = new Float32Array(tTriCount);
+    for (let t = 0; t < tTriCount; t++) {
+      const a = tTris[t * 3] * 3;
+      const b = tTris[t * 3 + 1] * 3;
+      const c = tTris[t * 3 + 2] * 3;
+      cX[t] = (tPos[a] + tPos[b] + tPos[c]) / 3;
+      cY[t] = (tPos[a + 1] + tPos[b + 1] + tPos[c + 1]) / 3;
+      cZ[t] = (tPos[a + 2] + tPos[b + 2] + tPos[c + 2]) / 3;
+      const abx = tPos[b] - tPos[a], aby = tPos[b + 1] - tPos[a + 1], abz = tPos[b + 2] - tPos[a + 2];
+      const acx = tPos[c] - tPos[a], acy = tPos[c + 1] - tPos[a + 1], acz = tPos[c + 2] - tPos[a + 2];
+      const nx = aby * acz - abz * acy;
+      const ny = abz * acx - abx * acz;
+      const nz = abx * acy - aby * acx;
+      const inv = 1 / Math.max(Math.hypot(nx, ny, nz), 1e-12);
+      nX[t] = nx * inv;
+      nY[t] = ny * inv;
+      nZ[t] = nz * inv;
     }
 
-    if (camAnimT < 1) {
-      camAnimT = Math.min(1, camAnimT + frameDt * 2.4);
-      const ease = 1 - Math.pow(1 - camAnimT, 3);
-      camera.position.lerpVectors(camFromPos, camToPos, ease);
-      controls.target.lerpVectors(camFromTgt, camToTgt, ease);
+    let minGap = Infinity;
+    let penVerts = 0;
+    for (let i = 0; i < gVerts; i++) {
+      const px = gPos[i * 3];
+      const py = gPos[i * 3 + 1];
+      const pz = gPos[i * 3 + 2];
+      let bestD2 = Infinity;
+      let bestT = 0;
+      for (let t = 0; t < tTriCount; t++) {
+        const dx = px - cX[t];
+        const dy = py - cY[t];
+        const dz = pz - cZ[t];
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestT = t;
+        }
+      }
+      const signed =
+        (px - cX[bestT]) * nX[bestT] +
+        (py - cY[bestT]) * nY[bestT] +
+        (pz - cZ[bestT]) * nZ[bestT];
+      if (signed < minGap) minGap = signed;
+      if (signed < -0.0025) penVerts++;
     }
+
+    // Verify open top/bottom torso seams stay 0.000 mm watertight against target pose
+    let maxGap = 0;
+    const tgt = figure.currentTargets;
+    for (let k = 0; k < figure.boundaryVertices.length; k++) {
+      const v = figure.boundaryVertices[k];
+      const d = Math.hypot(
+        tPos[v * 3] - tgt[v * 3],
+        tPos[v * 3 + 1] - tgt[v * 3 + 1],
+        tPos[v * 3 + 2] - tgt[v * 3 + 2],
+      );
+      if (d > maxGap) maxGap = d;
+    }
+
+    return {
+      minClearanceMm: minGap * 1000,
+      penetratedClothVerts: penVerts,
+      maxBoundaryGapMm: maxGap * 1000,
+    };
+  }
+
+  // Deterministic fixed-step helper for Playwright verification
+  async function stepFixed(substeps: number): Promise<void> {
+    for (let i = 0; i < substeps; i++) {
+      breathTime += FIXED_DT;
+      figure.evaluatePose(breathTime, breathEnabled, torsoTargetScratch, boundaryTargetScratch);
+      torsoBody.setTargetPositions(torsoTargetScratch);
+      torsoBody.setPinTargets(figure.boundaryVertices, boundaryTargetScratch);
+      advanceAutoDemo(FIXED_DT);
+      syncGroup.stepAndSync(1);
+    }
+    if (garmentBody) {
+      const pos = await garmentBody.readPositions();
+      liveGarmentPos.set(pos);
+    }
+    const tPos = await torsoBody.readPositions();
+    liveTorsoPos.set(tPos);
+    updateGrabVisuals();
+  }
+
+  function getGarmentScreenPoint(): { x: number; y: number } | null {
+    if (!garmentData || liveGarmentPos.length === 0) return null;
+    const v = garmentData.demoGrabVertex;
+    const p = new THREE.Vector3(
+      liveGarmentPos[v * 3],
+      liveGarmentPos[v * 3 + 1],
+      liveGarmentPos[v * 3 + 2],
+    );
+    p.project(camera);
+    const rect = renderer.domElement.getBoundingClientRect();
+    return {
+      x: rect.left + (p.x * 0.5 + 0.5) * rect.width,
+      y: rect.top + (-p.y * 0.5 + 0.5) * rect.height,
+    };
+  }
+
+  // Main render & physics loop (zero per-frame heap allocations)
+  let lastFrameMs = performance.now();
+  let fpsAccum = 0;
+  let fpsFrames = 0;
+  let hudTick = 0;
+
+  function frame(now: number): void {
+    requestAnimationFrame(frame);
+    const dt = Math.min((now - lastFrameMs) / 1000, 0.05);
+    lastFrameMs = now;
+
+    if (!paused) {
+      breathTime += dt;
+      figure.evaluatePose(breathTime, breathEnabled, torsoTargetScratch, boundaryTargetScratch);
+      torsoBody.setTargetPositions(torsoTargetScratch);
+      torsoBody.setPinTargets(figure.boundaryVertices, boundaryTargetScratch);
+      advanceAutoDemo(dt);
+      syncGroup.advanceAndSync(dt);
+
+      garmentStream?.scheduleReadback();
+      torsoStream.scheduleReadback();
+    }
+
+    garmentStream?.consumeLatest(liveGarmentPos);
+    const torsoUpdated = torsoStream.consumeLatest(liveTorsoPos);
+    if (activeGrab) updateGrabVisuals();
 
     controls.update();
     renderer.render(scene, camera);
 
-    frameTimestamps.push(now);
-    const cutoff = now - 500;
-    while (frameTimestamps.length > 0 && frameTimestamps[0] < cutoff) frameTimestamps.shift();
-    if (now - lastFpsPaint >= 250 && frameTimestamps.length >= 2) {
-      lastFpsPaint = now;
-      const spanMs = frameTimestamps[frameTimestamps.length - 1] - frameTimestamps[0];
-      const fps = spanMs > 0 ? Math.round(((frameTimestamps.length - 1) * 1000) / spanMs) : 0;
-      const totalV = animBody.vertexCount + corsetBody.vertexCount;
-      statsEl.textContent = `${fps} fps · ${totalV.toLocaleString()} verts · ${deformableMode ? 'deformable' : 'rigid'} body`;
+    fpsAccum += dt;
+    fpsFrames++;
+    hudTick++;
+    if (fpsAccum >= 0.4) {
+      const fps = Math.round(fpsFrames / fpsAccum);
+      const stats = world.getStats();
+      statsEl.textContent = `${fps} fps · ${stats.vertexCount.toLocaleString()} verts · WebGPU`;
+      fpsAccum = 0;
+      fpsFrames = 0;
     }
-
-    if (!metricsPollBusy && !disposed && now - lastMetricsPoll >= 320) {
-      lastMetricsPoll = now;
-      metricsPollBusy = true;
-      void Promise.all([animBody.readDeformationMetrics(), corsetBody.readPositions(cachedCorsetPos)])
-        .then(([m]) => {
-          if (!disposed) {
-            maxIndentEl.textContent = `${(m.maxDeviationM * 1000).toFixed(1)} mm`;
-            meanIndentEl.textContent = `${(m.meanDeviationM * 1000).toFixed(2)} mm`;
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          metricsPollBusy = false;
-        });
+    if (torsoUpdated || hudTick % 12 === 0) {
+      const m = computeLiveMetricsFromArrays();
+      mMaxEl.textContent = `${m.maxMm.toFixed(1)} mm`;
+      mVertsEl.textContent = `${m.indentedVerts} verts`;
     }
-  });
+  }
 
-  window.addEventListener('pagehide', disposeAll);
+  // Expose clean inspection & Playwright verification hook
+  (window as unknown as Record<string, unknown>).__contour = {
+    ready: true,
+    get simTime() { return world.getStats().simTime; },
+    get stepCount() { return world.getStats().stepCount; },
+    get torsoVertCount() { return torsoBody.vertexCount; },
+    get garmentVertCount() { return garmentBody?.vertexCount ?? 0; },
+    get style() { return currentStyle; },
+    get grabbing() { return activeGrab !== null; },
+    gpuErrors,
+    get nanEvents() { return nanEvents; },
+    bindingModes: () => [torsoBinding.mode, garmentBinding?.mode ?? 'none'],
+    setDeformable: (on: boolean) => applyDeformableMode(on),
+    setView: (view: InspectionView) => applyInspectionView(view),
+    setGarment: (style: GarmentStyle) => mountGarment(style),
+    setRegularization: (mode: AnimatedBodyRegularization) => {
+      currentReg = mode;
+      torsoBody.setRegularization(mode);
+      for (const b of regBtns) b.classList.toggle('on', b.dataset.reg === mode);
+    },
+    setFirmness: (k: number) => {
+      userTissueFirmness = k;
+      skinStiffInput.value = String(k);
+      stiffOut.textContent = `${k} N/m`;
+      if (deformableEnabled) torsoBody.setTargetStiffness(k);
+    },
+    setPaused: (p: boolean) => {
+      paused = p;
+      pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    },
+    startPullDemo,
+    releaseGrab,
+    getGarmentScreenPoint,
+    stepFixed,
+    readMetrics: (): Promise<AnimatedBodyMetrics> => torsoBody.readDeformationMetrics(),
+    checkPenetration,
+    diagnostics: () => world.readDiagnostics(),
+    reset: () => mountGarment(currentStyle),
+    renderNow: () => {
+      controls.update();
+      renderer.render(scene, camera);
+    },
+  };
+
+  // Fade out loading veil once first frame renders
+  controls.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(() => veilEl.classList.add('gone'));
+  requestAnimationFrame(frame);
 }
 
-init().catch((err) => {
-  const veil = document.getElementById('veil');
-  veil?.classList.add('gone');
-  const msg = document.getElementById('panel-msg');
-  if (msg) {
-    msg.hidden = false;
-    msg.textContent = err instanceof Error ? err.message : String(err);
-  }
-  console.error('[contour]', err);
+boot().catch((err) => {
+  showFatalError(`Unexpected error: ${(err as Error).message}`);
 });

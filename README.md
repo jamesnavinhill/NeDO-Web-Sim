@@ -417,32 +417,35 @@ const world = await createWorld({
   preloadPipelines: ['cloth', 'selfContact', 'animatedBody', 'skinning'],
 });
 
-// 1. Deformable character torso patch (seam vertices ramp up stiffness via vertexStiffnessScale)
+// 1. Deformable character torso patch: pin open seam rings via `pinnedVertices` (0.000 mm seam gap
+//    without polluting NeDO's group_rms) and keep interior `vertexStiffnessScale` well-conditioned (~0.8x..2.2x)
 const torso = world.addAnimatedBody({
   positions: torsoRestPositions,
   triangles: torsoTriangles,
-  targetStiffness: 42,                  // N/m soft tissue yield under tight garments
-  vertexStiffnessScale: seamRampArray,  // per-vertex multiplier (e.g. 120x at static mesh border -> 1x on waist)
-  membraneStiffness: 160,               // per-substep animated rest-shape membrane regularization
-  regularization: 'membrane',           // 'membrane' | 'laplacian' | 'none'
-  friction: 0.5,
-  contactRadius: 0.004,
+  pinnedVertices: openBoundaryRingIndices, // keeps seams watertight with surrounding SkinnedMesh
+  targetStiffness: 22,                     // N/m soft tissue yield (softer than cloth triKe for visible indent)
+  vertexStiffnessScale: complianceWeights, // gentle anatomical multiplier (e.g. 2.2x near seam -> 0.8x waist)
+  membraneStiffness: 34,                   // per-substep animated rest-shape membrane regularization
+  regularization: 'membrane',              // 'membrane' | 'laplacian' | 'none'
+  friction: 0.48,
+  contactRadius: 0.0045,
 });
 
-// 2. Fitted garment colliding two-way with the yielding torso + live surface-triangle anchors
-const corset = world.addCloth({
-  positions: corsetPositions,
-  triangles: corsetTriangles,
-  material: { ...ClothPresets.silk, triKe: 36, triKa: 72, strainDamping: 0.002 },
+// 2. Fitted garment colliding two-way with the yielding torso + live surface-triangle stays
+const bodice = world.addCloth({
+  positions: bodiceRestPositions,
+  triangles: bodiceTriangles,
+  material: { ...ClothPresets.cotton, triKe: 95, triKa: 190, edgeKe: 0.0022, dampingRate: 1.4 },
 });
-const anchor = world.addSurfaceAttachment({
-  body: corset,
+const stay = world.addSurfaceAttachment({
+  body: bodice,
   vertexIndex: 12,
   surfaceBody: torso,
   triangleIndex: 42,
   barycentric: [0.5, 0.25, 0.25],
-  localOffset: [0, 0, 0.004], // tracks triangle normal/tangent frame as skin deforms
-  stiffness: 120,
+  localOffset: [0, 0, 0.0045], // tracks triangle normal/tangent frame as skin deforms
+  stiffness: 46,
+  damping: 0.95,               // relative-velocity damping against moving surface target
 });
 
 const syncGroup = createThreeSyncGroup({
@@ -450,14 +453,15 @@ const syncGroup = createThreeSyncGroup({
   world,
   bindings: [
     createThreeBinding({ renderer, world, body: torso, mesh: torsoMesh }),
-    createThreeBinding({ renderer, world, body: corset, mesh: corsetMesh }),
+    createThreeBinding({ renderer, world, body: bodice, mesh: bodiceMesh }),
   ],
 });
 
-// Per-frame: feed skinned world-space targets; kinematicInterpolation smooths substeps automatically
+// Per-frame: feed skinned world-space targets + seam pins; kinematicInterpolation smooths substeps automatically
 renderer.setAnimationLoop(() => {
-  sampleSkinnedTorsoTargets(outTargets);
+  sampleSkinnedTorsoTargets(outTargets, outBoundaryTargets);
   torso.setTargetPositions(outTargets);
+  torso.setPinTargets(openBoundaryRingIndices, outBoundaryTargets);
   syncGroup.advanceAndSync(dt);
   renderer.render(scene, camera);
 });
@@ -543,51 +547,51 @@ Measured via `npm run bench` (Playwright driving real Google Chrome with hardwar
 
 | Workload | Vertices | Elements | Precision | Active Contacts (VT / EE) | ms / substep | Effective 60 Hz FPS (5 substeps/frame) | Real-Time Factor | Inverted Tets |
 | --- | ---: | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 409 / 1,503 | **1.928 ms** | **103.7 FPS** | **1.73×** | 0 |
-| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 414 / 1,513 | **1.782 ms** | **112.3 FPS** | **1.87×** | 0 |
-| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 406 / 1,491 | **1.463 ms** | **136.7 FPS** | **2.28×** | 0 |
-| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 410 / 1,508 | **1.205 ms** | **166.0 FPS** | **2.77×** | 0 |
-| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.102 ms** | **181.5 FPS** | **3.03×** | 0 |
-| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **0.848 ms** | **235.8 FPS** | **3.93×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,912 / 82,550 | **3.387 ms** | **59.1 FPS** | **0.98×** | 0 |
-| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,732 / 81,966 | **2.857 ms** | **70.0 FPS** | **1.17×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 138,756 / 316,170 | **7.730 ms** | **25.9 FPS** | **0.43×** | 0 |
-| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 138,760 / 316,178 | **6.315 ms** | **31.7 FPS** | **0.53×** | 0 |
-| **Animated Torso + Pressing Belt (`1/180 s`)** | 2,196 | skin + belt | `fp32` | 15,665 / 39,851 | **2.640 ms** | **126.3 FPS** (3 substeps/frame) | **2.10×** | 0 |
-| **Animated Torso + Pressing Belt (`1/180 s`)** | 2,196 | skin + belt | `f16` | 15,417 / 39,224 | **2.312 ms** | **144.2 FPS** (3 substeps/frame) | **2.40×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `fp32` | 409 / 1,503 | **1.973 ms** | **101.4 FPS** | **1.69×** | 0 |
+| **Squishy Ball (`dat-exact`)** | 1,331 | 6,000 tets | `f16` | 414 / 1,513 | **1.877 ms** | **106.6 FPS** | **1.78×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `fp32` | 406 / 1,491 | **1.550 ms** | **129.0 FPS** | **2.15×** | 0 |
+| **Squishy Ball (`substep` refresh)** | 1,331 | 6,000 tets | `f16` | 410 / 1,508 | **1.295 ms** | **154.4 FPS** | **2.57×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `fp32` | 0 / 0 | **1.148 ms** | **174.2 FPS** | **2.90×** | 0 |
+| **Squishy Ball (`selfContact: false`)** | 1,331 | 6,000 tets | `f16` | 0 / 0 | **0.873 ms** | **229.0 FPS** | **3.82×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `fp32` | 26,427 / 80,875 | **3.407 ms** | **58.7 FPS** | **0.98×** | 0 |
+| **3-Layer Cloth Sphere** | 2,883 | 5,400 tris | `f16` | 26,854 / 82,202 | **2.973 ms** | **67.3 FPS** | **1.12×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `fp32` | 138,760 / 316,178 | **7.607 ms** | **26.3 FPS** | **0.44×** | 0 |
+| **High-Res Cloth (10K)** | 10,201 | 20,000 tris | `f16` | 138,760 / 316,178 | **6.158 ms** | **32.5 FPS** | **0.54×** | 0 |
+| **Animated Torso + Pressing Belt (`1/180 s`, `W_rel` bucket culling)** | 2,196 | skin + belt | `fp32` | 15,512→8,266 / 39,467→21,846 | **2.783 ms** | **119.8 FPS** (3 substeps/frame) | **2.00×** | 0 |
+| **Animated Torso + Pressing Belt (`1/180 s`, `W_rel` bucket culling)** | 2,196 | skin + belt | `f16` | 15,183→8,045 / 38,599→21,228 | **2.493 ms** | **133.7 FPS** (3 substeps/frame) | **2.23×** | 0 |
 
 ### Realistic Downstream Multi-Instance & Render-Contention Benchmarks (`npm run bench`, Apple M5 / Chrome 159 WebGPU, `f16`)
 
 | Workload | Bodies / Colliders | Vertices | Active Contacts (VT / EE) | ms / substep | Effective 60 Hz FPS (5 substeps/frame) | Inverted Tets |
 | --- | --- | ---: | --- | ---: | ---: | ---: |
-| **Crowded Level (24 bodies, 24 groups, all awake)** | 24 / 1 | 2,796 | 0 / 0 | **1.642 ms** | **121.8 FPS** | 0 |
-| **Crowded Level (24 bodies: 4 active + 20 sleeping)** | 24 / 1 | 2,796 | 0 / 0 | **0.880 ms** | **227.3 FPS** (**1.87×** vs all awake) | 0 |
-| **Multi-Character Cloth (8 capes, 97 colliders)** | 8 / 97 | 3,528 | 806 / 2,108 | **2.414 ms** | **82.9 FPS** | 0 |
-| **Mixed-Scale World (1 coarse curtain + 8 fine soft bodies)** | 9 / 1 | 1,121 | 0 / 0 | **1.068 ms** | **187.3 FPS** | 0 |
+| **Crowded Level (24 bodies, 24 groups, all awake)** | 24 / 1 | 2,796 | 0 / 0 | **1.744 ms** | **114.7 FPS** | 0 |
+| **Crowded Level (24 bodies: 4 active + 20 sleeping)** | 24 / 1 | 2,796 | 0 / 0 | **0.864 ms** | **231.5 FPS** (**2.02×** vs all awake) | 0 |
+| **Multi-Character Cloth (8 capes, 97 colliders)** | 8 / 97 | 3,528 | 730 / 1,932 | **2.452 ms** | **81.6 FPS** | 0 |
+| **Mixed-Scale World (1 coarse curtain + 8 fine soft bodies)** | 9 / 1 | 1,121 | 0 / 0 | **1.064 ms** | **188.0 FPS** | 0 |
 
-- **Render + Sim Contention (12 embedded soft bodies + 4 cloths = 16 bindings, Three.js `WebGPURenderer` @ 1280×800 PBR + shadows, 5 substeps/frame)**: **`11.1 ms` p50 / `12.7 ms` p95** full rendered frame with `createThreeSyncGroup` (1 `queue.submit()` + `autoUpdateBounds: true`, vs `11.2 ms` p50 / `11.7 ms` p95 unbatched across 17 submits).
+- **Render + Sim Contention (12 embedded soft bodies + 4 cloths = 16 bindings, Three.js `WebGPURenderer` @ 1280×800 PBR + shadows, 5 substeps/frame)**: **`11.5 ms` p50 / `12.3 ms` p95** full rendered frame with `createThreeSyncGroup` (1 `queue.submit()` + `autoUpdateBounds: true`, vs `11.8 ms` p50 / `12.7 ms` p95 unbatched across 17 submits).
 
 ### NeDORigid, Articulation & Coupled Rigid–Soft Benchmarks (`npm run bench`, Apple M5 / Chrome 159 WebGPU, FP32)
 
 | Workload | Rigid Bodies / Joints | Soft Verts | Timestep | Iterations | Active Rigid Contacts | ms / substep | Effective 60 Hz FPS | Real-Time Factor | Inverted Tets / Overflow |
 | --- | --- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| **6-Link Revolute Chain** | 6 / 6 revolute | 0 | `1/240 s` | `10r` | 0 | **0.906 ms** | **276.0 FPS** (4 substeps/frame) | **4.60×** | 0 / 0 |
-| **5-Box Stack (`nedo_box_stack`)** | 5 / 0 | 0 | `1/240 s` | `10r` | 16 | **0.962 ms** | **260.0 FPS** (4 substeps/frame) | **4.33×** | 0 / 0 |
-| **20-Box Dense Pile** | 20 / 0 | 0 | `1/240 s` | `10r` | 64 | **0.978 ms** | **255.5 FPS** (4 substeps/frame) | **4.26×** | 0 / 0 |
-| **Coupled Gripper + Soft Cube** | 3 / 3 prismatic | 125 (320 tets) | `1/300 s` | `8d / 10r` | 0 | **2.391 ms** | **83.7 FPS** (5 substeps/frame) | **1.39×** | 0 / 0 |
+| **6-Link Revolute Chain** | 6 / 6 revolute | 0 | `1/240 s` | `10r` | 0 | **1.093 ms** | **228.7 FPS** (4 substeps/frame) | **3.81×** | 0 / 0 |
+| **5-Box Stack (`nedo_box_stack`)** | 5 / 0 | 0 | `1/240 s` | `10r` | 16 | **1.082 ms** | **231.1 FPS** (4 substeps/frame) | **3.85×** | 0 / 0 |
+| **20-Box Dense Pile** | 20 / 0 | 0 | `1/240 s` | `10r` | 65 | **1.015 ms** | **246.3 FPS** (4 substeps/frame) | **4.11×** | 0 / 0 |
+| **Coupled Gripper + Soft Cube** | 3 / 3 prismatic | 125 (320 tets) | `1/300 s` | `8d / 10r` | 0 | **2.433 ms** | **82.2 FPS** (5 substeps/frame) | **1.37×** | 0 / 0 |
 
 ### Full Rendered Showcase Benchmarks (`npm run bench`, Three.js `WebGPURenderer` @ 1280×800 / 1280×720)
 
 | Showcase | Sim Mesh | Visual Mesh / Bindings | Precision | Rendered Frame (p50 / p95) | Physics ms / substep | Effective 60 Hz Physics FPS | Real-Time Factor | Inverted Tets |
 | --- | --- | --- | :---: | --- | ---: | ---: | ---: | ---: |
-| **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 2,138 v / 4,128 tris | welded UV seams / 1 binding | `f16` | **16.7 / 33.4 ms** (54.8 FPS) | **2.128 ms** | **94.0 FPS** | **1.57×** | 0 |
-| **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 33.3 ms** (52.8 FPS) | **2.147 ms** | **93.2 FPS** | **1.55×** | 0 |
-| **Contour** (deformable dancer torso + cinched satin corset, `1/180 s`, `14.2 mm` live skin indent, `13,775 -> 10,206` distance-bucketed VT pairs) | 2,195 v | seamless torso patch + corset / 2 bindings | `f16` | **16.7 / 16.8 ms** (57.3 FPS) | **2.312 ms** *(headless 2.2K)* | **144.2 FPS** (3 substeps/frame) | **2.40×** | 0 |
+| **Atelier Nocturne** (`wind=50, turn=50`, 41 kinematic colliders) | 2,138 v / 4,128 tris | welded UV seams / 1 binding | `f16` | **16.7 / 33.3 ms** (52.0 FPS) | **2.193 ms** | **91.2 FPS** | **1.52×** | 0 |
+| **Gelée** (4 desserts, active jolt, PBR transmission/clearcoat) | 1,216 v / 4,596 tets | 58,016 verts / 4 bindings | `f16` | **16.7 / 33.4 ms** (51.3 FPS) | **2.418 ms** | **82.7 FPS** | **1.38×** | 0 |
+| **Contour** (fitted ribbed bodice on deformable figure, `1/150 s`, `9.36 mm` rest / `30.3 mm` grab indent) | 4,456 v | watertight torso + bodice / 2 bindings | `f16` | **16.7 / 16.8 ms** (60.5 FPS) | **3.928 ms** | **101.8 FPS** (2.5 substeps/frame) | **1.70×** | 0 |
 
-- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`11.9 ms`** cold core compilation (`+2.8 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.7 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
-- **72,361-Vertex Barycentric GPU Skinning**: **`0.153 ms/frame`** with `normalMode: 'recompute'` vs. **`0.047 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**3.3× faster**).
-- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.69 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
-- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.0 ms` p50 / `0.1 ms` p95** CPU encode time (`27.34 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
+- **Pipeline Initialization (per-`GPUDevice` async cache)**: **`12.5 ms`** cold core compilation (`+2.9 ms` optional `warmPipelines(['tet', 'skinning', 'telemetry'])`); **`0.6 ms`** for subsequent `createWorld()` calls sharing the same `GPUDevice`.
+- **72,361-Vertex Barycentric GPU Skinning**: **`0.153 ms/frame`** with `normalMode: 'recompute'` vs. **`0.048 ms/frame`** with zero-atomic `normalMode: 'cofactor'` (**3.2× faster**).
+- **WebGL Async Staging Ring (`AsyncReadbackBridge`, 2,809 verts, positions + smooth normals)**: non-blocking triple-buffered `MAP_READ` ring averaged `9.83 ms` total main-thread loop time (including `8 ms` frame pacing) with zero GPU stalls and automatic in-flight backpressure.
+- **Interactive Edits on 10K Cloth (`pinVertex` + localized `applyForce` every frame, 5 substeps/frame)**: **`0.0 ms` p50 / `0.1 ms` p95** CPU encode time (`28.25 ms` avg GPU frame) via batched GPU vertex patches and dirty-range force uploads.
 
 ---
 

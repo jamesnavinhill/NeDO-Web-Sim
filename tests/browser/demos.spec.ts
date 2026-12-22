@@ -893,7 +893,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
     expect(violations, `Dancer airtight physics/penetration violations (d2SubstepMs=${samples.d2SubstepMs}ms)`).toEqual([]);
   });
 
-  test('runs Contour deformable animated dancer torso with live corset skin indentation, A/B rigid toggle, and zero GPU errors', async ({
+  test('runs Contour fitted-garment studio with pointer grab body deformation, watertight seams, A/B rigid toggle, and zero GPU errors', async ({
     page,
   }) => {
     test.setTimeout(90_000);
@@ -915,85 +915,139 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       { timeout: 60_000 },
     );
 
-    const res = await page.evaluate(async () => {
-      interface ContourHook {
-        ready: boolean;
-        simTime: number;
-        stepCount: number;
-        gpuErrors: string[];
-        nanEvents: number;
-        torsoVertCount: number;
-        corsetVertCount: number;
-        bindingModes: () => string[];
-        setDeformable: (on: boolean) => void;
-        setHeatmap: (on: boolean) => void;
-        setRegularization: (m: 'membrane' | 'laplacian' | 'none') => void;
-        selectDance: (id: string) => void;
-        setPaused: (p: boolean) => void;
-        stepFixed: (n: number) => Promise<void>;
-        readMetrics: () => Promise<{ maxDeviationM: number; meanDeviationM: number; indentedVertexCount: number }>;
-        diagnostics: () => Promise<{ nanDetected: boolean; vtOverflow: number; eeOverflow: number }>;
-        reset: () => Promise<void>;
-        renderNow: () => void;
-      }
+    interface ContourHook {
+      ready: boolean;
+      simTime: number;
+      stepCount: number;
+      gpuErrors: string[];
+      nanEvents: number;
+      torsoVertCount: number;
+      garmentVertCount: number;
+      style: 'bodice' | 'corset';
+      grabbing: boolean;
+      bindingModes: () => string[];
+      setDeformable: (on: boolean) => void;
+      setView: (v: 'studio' | 'sheer' | 'indent') => void;
+      setGarment: (s: 'bodice' | 'corset') => void;
+      setRegularization: (m: 'membrane' | 'laplacian' | 'none') => void;
+      setPaused: (p: boolean) => void;
+      startPullDemo: () => void;
+      releaseGrab: () => void;
+      getGarmentScreenPoint: () => { x: number; y: number } | null;
+      stepFixed: (n: number) => Promise<void>;
+      readMetrics: () => Promise<{ maxDeviationM: number; meanDeviationM: number; indentedVertexCount: number }>;
+      checkPenetration: () => Promise<{ minClearanceMm: number; penetratedClothVerts: number; maxBoundaryGapMm: number }>;
+      diagnostics: () => Promise<{ nanDetected: boolean; vtOverflow: number; eeOverflow: number }>;
+      reset: () => void;
+      renderNow: () => void;
+    }
+
+    // 1. Let fitted bodice settle cleanly in studio mode
+    const restRes = await page.evaluate(async () => {
       const c = (window as unknown as { __contour: ContourHook }).__contour;
       c.setPaused(true);
-
-      // 1. Deformable mode on live Dance 1 (~1.0s)
-      await c.stepFixed(180);
+      await c.stepFixed(90);
       c.renderNow();
-      const deformMetrics = await c.readMetrics();
-      const deformDiag = await c.diagnostics();
+      return {
+        bindingModes: c.bindingModes(),
+        torsoVertCount: c.torsoVertCount,
+        garmentVertCount: c.garmentVertCount,
+        metrics: await c.readMetrics(),
+        pen: await c.checkPenetration(),
+        diag: await c.diagnostics(),
+        grabPt: c.getGarmentScreenPoint(),
+      };
+    });
 
-      // 2. Switch to Dance 2 & Laplacian regularization briefly to verify live mode switching
-      c.selectDance('dance_03');
-      c.setRegularization('laplacian');
-      await c.stepFixed(60);
-      const lapMetrics = await c.readMetrics();
-      const lapDiag = await c.diagnostics();
+    if (captureDir) {
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: `${captureDir}/contour-studio.png` });
+    }
 
-      // 3. Switch back to Membrane + Rigid mode A/B comparison (skin must rebound significantly!)
-      c.setRegularization('membrane');
+    // 2. Real interactive mouse pointer grab & drag on the fitted garment -> visibly deforms body mesh!
+    expect(restRes.grabPt).not.toBeNull();
+    await page.evaluate(() => (window as unknown as { __contour: ContourHook }).__contour.setPaused(false));
+    await page.mouse.move(restRes.grabPt!.x, restRes.grabPt!.y);
+    await page.mouse.down();
+    for (let i = 1; i <= 10; i++) {
+      await page.mouse.move(restRes.grabPt!.x + i * 16, restRes.grabPt!.y + i * 2);
+      await page.waitForTimeout(45);
+    }
+    await page.waitForTimeout(450);
+
+    const grabRes = await page.evaluate(async () => {
+      const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.setPaused(true);
+      await c.stepFixed(20);
+      c.renderNow();
+      return {
+        grabbing: c.grabbing,
+        metrics: await c.readMetrics(),
+        pen: await c.checkPenetration(),
+        diag: await c.diagnostics(),
+      };
+    });
+
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/contour-pull.png` });
+      await page.evaluate(() => {
+        const c = (window as unknown as { __contour: ContourHook }).__contour;
+        c.setView('sheer');
+        c.renderNow();
+      });
+      await page.waitForTimeout(240);
+      await page.screenshot({ path: `${captureDir}/contour-sheer.png` });
+      await page.evaluate(() => {
+        const c = (window as unknown as { __contour: ContourHook }).__contour;
+        c.setView('indent');
+        c.renderNow();
+      });
+      await page.waitForTimeout(240);
+      await page.screenshot({ path: `${captureDir}/contour-indent.png` });
+    }
+
+    // Release grab & verify elastic rebound + corset swap + rigid A/B toggle
+    await page.mouse.up();
+    const afterRes = await page.evaluate(async () => {
+      const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.setView('studio');
+      await c.stepFixed(90);
+      c.renderNow();
+      const reboundMetrics = await c.readMetrics();
+      const reboundDiag = await c.diagnostics();
+
+      // Switch to Rigid body mode (A/B comparison)
       c.setDeformable(false);
       await c.stepFixed(90);
       const rigidMetrics = await c.readMetrics();
       const rigidDiag = await c.diagnostics();
 
-      // 4. Switch back to Deformable + reset cleanly
+      // Switch back to Deformable + Laplacian + Waist Corset silhouette
       c.setDeformable(true);
-      c.selectDance('dance_01');
-      await c.reset();
-      await c.stepFixed(60);
+      c.setRegularization('laplacian');
+      c.setGarment('corset');
+      await c.stepFixed(70);
       c.renderNow();
-      const afterResetMetrics = await c.readMetrics();
-      const afterResetDiag = await c.diagnostics();
+      const corsetMetrics = await c.readMetrics();
+      const corsetPen = await c.checkPenetration();
+      const corsetDiag = await c.diagnostics();
 
       return {
-        bindingModes: c.bindingModes(),
-        torsoVertCount: c.torsoVertCount,
-        corsetVertCount: c.corsetVertCount,
-        gpuErrors: c.gpuErrors,
+        grabbingAfterUp: c.grabbing,
+        gpuErrors: c.gpuErrors.slice(),
         nanEvents: c.nanEvents,
-        deformMetrics,
-        deformDiag,
-        lapMetrics,
-        lapDiag,
+        reboundMetrics,
+        reboundDiag,
         rigidMetrics,
         rigidDiag,
-        afterResetMetrics,
-        afterResetDiag,
+        corsetMetrics,
+        corsetPen,
+        corsetDiag,
       };
     });
 
     if (captureDir) {
-      await page.screenshot({ path: `${captureDir}/contour-studio.png` });
-      await page.evaluate(() => {
-        const c = (window as unknown as { __contour: { setHeatmap: (on: boolean) => void; renderNow: () => void } }).__contour;
-        c.setHeatmap(true);
-        c.renderNow();
-      });
-      await page.waitForTimeout(100);
-      await page.screenshot({ path: `${captureDir}/contour-heatmap.png` });
+      await page.screenshot({ path: `${captureDir}/contour-corset.png` });
     }
 
     page.off('pageerror', onPageErr);
@@ -1002,24 +1056,45 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
 
     expect(pageErrors, 'pageErrors on contour').toEqual([]);
     expect(consoleErrors, 'consoleErrors on contour').toEqual([]);
-    expect(res.gpuErrors, 'WebGPU uncapturederror on contour').toEqual([]);
-    expect(res.nanEvents).toBe(0);
-    expect(res.bindingModes).toEqual(['webgpu-direct', 'webgpu-direct']);
-    expect(res.torsoVertCount).toBeGreaterThan(1500);
-    expect(res.corsetVertCount).toBeGreaterThan(400);
-    expect(res.deformDiag.nanDetected).toBe(false);
-    expect(res.deformDiag.vtOverflow).toBe(0);
-    expect(res.deformDiag.eeOverflow).toBe(0);
-    expect(res.lapDiag.nanDetected).toBe(false);
-    expect(res.rigidDiag.nanDetected).toBe(false);
-    expect(res.afterResetDiag.nanDetected).toBe(false);
-    // Genuine measurable waist indentation under pre-cinched corset (>= 2 mm)
-    expect(res.deformMetrics.maxDeviationM, 'deformable max skin indentation (m)').toBeGreaterThan(0.002);
-    expect(res.deformMetrics.indentedVertexCount).toBeGreaterThan(50);
-    // Rigid mode suppresses skin indentation strongly compared to deformable mode
-    expect(res.rigidMetrics.maxDeviationM, 'rigid mode suppresses indentation').toBeLessThan(
-      res.deformMetrics.maxDeviationM * 0.35,
+    expect(afterRes.gpuErrors, 'WebGPU uncapturederror on contour').toEqual([]);
+    expect(afterRes.nanEvents).toBe(0);
+    expect(restRes.bindingModes).toEqual(['webgpu-direct', 'webgpu-direct']);
+    expect(restRes.torsoVertCount).toBeGreaterThan(2000);
+    expect(restRes.garmentVertCount).toBeGreaterThan(900);
+    expect(restRes.diag.nanDetected).toBe(false);
+    expect(restRes.diag.vtOverflow).toBe(0);
+    expect(restRes.diag.eeOverflow).toBe(0);
+    expect(grabRes.diag.nanDetected).toBe(false);
+    expect(grabRes.diag.vtOverflow).toBe(0);
+    expect(grabRes.diag.eeOverflow).toBe(0);
+    expect(afterRes.reboundDiag.nanDetected).toBe(false);
+    expect(afterRes.rigidDiag.nanDetected).toBe(false);
+    expect(afterRes.corsetDiag.nanDetected).toBe(false);
+
+    // Watertight open boundary seams (pinnedVertices -> 0.000 mm seam gap, never tears!)
+    expect(restRes.pen.maxBoundaryGapMm, 'rest torso seam gap (mm)').toBeLessThan(0.1);
+    expect(grabRes.pen.maxBoundaryGapMm, 'grab torso seam gap (mm)').toBeLessThan(0.1);
+    expect(afterRes.corsetPen.maxBoundaryGapMm, 'corset torso seam gap (mm)').toBeLessThan(0.1);
+
+    // Natural fitted rest indentation (> 2 mm and physically bounded < 35 mm)
+    expect(restRes.metrics.maxDeviationM, 'rest fitted indentation (m)').toBeGreaterThan(0.002);
+    expect(restRes.metrics.maxDeviationM, 'rest fitted indentation bounded (m)').toBeLessThan(0.035);
+    expect(restRes.metrics.indentedVertexCount).toBeGreaterThan(60);
+
+    // Interactive pointer grab pulls garment taut and visibly increases body deformation!
+    expect(grabRes.grabbing, 'pointer grab engaged').toBe(true);
+    expect(grabRes.metrics.maxDeviationM, 'grab increases body deformation (m)').toBeGreaterThan(
+      restRes.metrics.maxDeviationM + 0.0025,
     );
-    expect(res.afterResetMetrics.maxDeviationM).toBeGreaterThan(0.002);
+    expect(grabRes.metrics.maxDeviationM, 'grab body deformation stays bounded (m)').toBeLessThan(0.065);
+    expect(afterRes.grabbingAfterUp, 'pointer release ends grab').toBe(false);
+
+    // Rigid mode suppresses indentation sharply compared to Deformable mode
+    expect(afterRes.rigidMetrics.maxDeviationM, 'rigid mode suppresses indentation').toBeLessThan(
+      restRes.metrics.maxDeviationM * 0.35,
+    );
+    // Corset swap produces strong clean indentation
+    expect(afterRes.corsetMetrics.maxDeviationM, 'corset indentation (m)').toBeGreaterThan(0.003);
+    expect(afterRes.corsetMetrics.maxDeviationM, 'corset indentation bounded (m)').toBeLessThan(0.040);
   });
 });

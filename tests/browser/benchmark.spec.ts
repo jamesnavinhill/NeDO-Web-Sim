@@ -1419,7 +1419,7 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       return { rows };
     });
 
-    // 2. Full Rendered Contour Showcase (real dancer GLB torso + corset + TSL heatmap)
+    // 2. Full Rendered Contour Showcase (fitted bodice on deformable sculpted figure)
     await page.goto('/examples/contour/');
     await page.waitForFunction(() => Boolean((window as unknown as { __contour?: { ready?: boolean } }).__contour?.ready), null, {
       timeout: 60_000,
@@ -1430,7 +1430,7 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       const c = (window as unknown as {
         __contour: {
           torsoVertCount: number;
-          corsetVertCount: number;
+          garmentVertCount: number;
           setPaused: (p: boolean) => void;
           stepFixed: (n: number) => Promise<void>;
           readMetrics: () => Promise<{ maxDeviationM: number; meanDeviationM: number }>;
@@ -1461,8 +1461,8 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       const diag = await c.diagnostics();
 
       return {
-        showcase: 'Contour (deformable dancer torso + corset)',
-        verts: c.torsoVertCount + c.corsetVertCount,
+        showcase: 'Contour (fitted bodice on deformable figure)',
+        verts: c.torsoVertCount + c.garmentVertCount,
         renderedAvgFps: Number((1000 / (sum / dts.length)).toFixed(1)),
         renderedP50Ms: Number(dts[Math.floor(dts.length * 0.5)].toFixed(2)),
         renderedP95Ms: Number(dts[Math.floor(dts.length * 0.95)].toFixed(2)),
