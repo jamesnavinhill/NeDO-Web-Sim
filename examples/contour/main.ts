@@ -116,11 +116,12 @@ async function init(): Promise<void> {
   setStatus('Initializing NeDO WebGPU solver…');
   const sharedDevice = getWebGPUDevice(renderer);
   const gpuErrors: string[] = [];
+  const onUncapturedError = (e: Event) => {
+    const err = (e as GPUUncapturedErrorEvent).error;
+    gpuErrors.push(err?.message ?? String(err));
+  };
   if (sharedDevice) {
-    sharedDevice.addEventListener('uncapturederror', (e: Event) => {
-      const err = (e as GPUUncapturedErrorEvent).error;
-      gpuErrors.push(err?.message ?? String(err));
-    });
+    sharedDevice.addEventListener('uncapturederror', onUncapturedError);
   }
 
   let skinStiffness = 180;
@@ -505,6 +506,7 @@ async function init(): Promise<void> {
     releaseGrab();
     window.removeEventListener('resize', onResize);
     window.removeEventListener('pagehide', disposeAll);
+    sharedDevice?.removeEventListener('uncapturederror', onUncapturedError);
     dom.removeEventListener('pointerdown', onPointerDown);
     dom.removeEventListener('pointermove', onPointerMove);
     dom.removeEventListener('pointerup', releaseGrab);

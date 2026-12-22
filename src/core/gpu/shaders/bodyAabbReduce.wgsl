@@ -17,6 +17,7 @@ struct BroadphaseParams {
 const META_DISABLED: u32 = 1u;
 const META_INACTIVE: u32 = 2u;
 const META_ALLOW_SELF: u32 = 4u;
+const META_ANIMATED: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> params: BroadphaseParams;
 @group(0) @binding(1) var<storage, read> bodyRanges: array<vec4<u32>>; // x=vOff, y=vCnt, z=id, w=collisionFilter
@@ -90,6 +91,7 @@ fn reduce_body_aabbs(
       if ((f0 & 0x20000000u) != 0u) { bMeta = bMeta | META_DISABLED; }
       if ((f0 & 0x8000u) != 0u) { bMeta = bMeta | META_INACTIVE; }
       if ((f0 & 0x40000000u) != 0u) { bMeta = bMeta | META_ALLOW_SELF; }
+      if (posMass[vOff].w < 0.0) { bMeta = bMeta | META_ANIMATED; }
       let grp = (f0 >> 1u) & 0x3fffu;
       bMeta = bMeta | (grp << 4u);
     } else {

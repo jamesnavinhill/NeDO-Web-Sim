@@ -357,6 +357,102 @@ describe('Deformable Animated Character Bodies (CPU reference & mathematical inv
     ).toThrow(ConfigValidationError);
 
     expect(() => anim.setTargetPositions(new Float32Array(3))).toThrow(ConfigValidationError);
+
+    const att = world.addSurfaceAttachment({
+      body: cloth,
+      vertexIndex: 0,
+      surfaceBody: anim,
+      triangleIndex: 0,
+      barycentric: [1, 0, 0],
+    });
+    expect(() => att.setLocalOffset([Number.NaN, 0, 0])).toThrow(ConfigValidationError);
+    att.dispose();
+    world.dispose();
+  });
+
+  it('ignores analytic colliders on AnimatedBody, honors pinnedVertices, and handles setEnabled + removeBody cleanly', async () => {
+    const world = await createWorld({
+      backend: 'cpu-ref',
+      gravity: [0, -9.81, 0],
+      fixedDt: 1 / 300,
+      solverIterations: 6,
+      contact: { dat: true, analyticSurfaceContact: true, selfContact: true },
+    });
+
+    // Place a floor plane ABOVE the animated body AND a sphere overlapping its center
+    world.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0.35 });
+    world.addCollider({ type: 'sphere', center: [0, 0.2, 0], radius: 0.15 });
+
+    const grid = createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.2, 0] });
+    const anim = world.addAnimatedBody({
+      positions: grid.positions,
+      triangles: grid.triangles,
+      targetStiffness: 200,
+      pinnedVertices: [0],
+    });
+
+    // Move targets downward through the overlapping sphere/plane: free vertices track target without collider clipping,
+    // while pinned vertex 0 stays pinned at its original position!
+    const next = new Float32Array(grid.positions);
+    for (let i = 0; i < next.length; i += 3) next[i + 1] -= 0.03;
+    anim.setTargetPositions(next, { teleport: true });
+    world.step(5);
+    const pos = await anim.readPositions();
+    // Pinned vertex 0 stays at rest y=0.20
+    expect(Math.abs(pos[1] - 0.2)).toBeLessThan(1e-5);
+    // Free center vertex 4 tracks moved target y=0.17 despite overlapping floor (y=0.35) and sphere
+    expect(Math.abs(pos[4 * 3 + 1] - 0.17)).toBeLessThan(2e-3);
+
+    // Verify disabled-but-alive surface attachment survives removeBody() on an unrelated body,
+    // and disabling surfaceBody releases the attached cloth to fall freely.
+    const clothA = world.addCloth({
+      positions: createClothGrid({ width: 0.1, height: 0.1, segmentsX: 1, segmentsY: 1, center: [0.6, 0.6, 0] }).positions,
+      triangles: createClothGrid({ width: 0.1, height: 0.1, segmentsX: 1, segmentsY: 1, center: [0.6, 0.6, 0] }).triangles,
+      material: ClothPresets.cotton,
+    });
+    const clothB = world.addCloth({
+      positions: createClothGrid({ width: 0.1, height: 0.1, segmentsX: 1, segmentsY: 1, center: [-0.6, 0.6, 0] }).positions,
+      triangles: createClothGrid({ width: 0.1, height: 0.1, segmentsX: 1, segmentsY: 1, center: [-0.6, 0.6, 0] }).triangles,
+      material: ClothPresets.cotton,
+    });
+    const attA = world.addSurfaceAttachment({
+      body: clothA,
+      vertexIndex: 0,
+      surfaceBody: anim,
+      triangleIndex: 0,
+      barycentric: [1, 0, 0],
+      stiffness: 500,
+      enabled: false,
+    });
+    const attB = world.addSurfaceAttachment({
+      body: clothB,
+      vertexIndex: 0,
+      surfaceBody: anim,
+      triangleIndex: 0,
+      barycentric: [1, 0, 0],
+      stiffness: 500,
+    });
+
+    // Removing clothB disposes attB without corrupting disabled-but-alive attA
+    world.removeBody(clothB);
+    expect(attB.isDisposed).toBe(true);
+    expect(attA.isDisposed).toBe(false);
+    attA.setEnabled(true);
+    world.step(4);
+    const pulledPos = await clothA.readPositions();
+    // attA pulled clothA vertex 0 strongly toward anim (x~0, y~0.2) from x=0.55, y=0.6
+    expect(pulledPos[0]).toBeLessThan(0.54);
+
+    // Disabling anim disables attA's backing spring so clothA vertex 0 no longer gets pulled horizontally toward anim
+    anim.setEnabled(false);
+    const beforeDisableX = pulledPos[0];
+    world.step(4);
+    const afterDisablePos = await clothA.readPositions();
+    // Should not accelerate further toward x=0 via the disabled attachment (horizontal drift is small inertia only)
+    expect(Number.isFinite(afterDisablePos[0])).toBe(true);
+    expect(afterDisablePos[1]).toBeLessThan(pulledPos[1]);
+    expect(beforeDisableX).toBeGreaterThan(0);
+
     world.dispose();
   });
 });

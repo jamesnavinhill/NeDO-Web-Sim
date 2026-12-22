@@ -568,6 +568,10 @@ describe('Joint analytical forces vs central finite differences', () => {
     );
     expect(exactSame.torque).toEqual([0, 0, 0]);
     expect(signFlip.torque).toEqual([0, 0, 0]);
+
+    // Pole-free at angle = pi (180-degree rotation): must stay strictly finite (no tan(pi/2) blowup)
+    const piFlip = evalBodyInertiaForce([0, 0, 0], [0, 0, 0, 1], [0, 0, 0], [1, 0, 0, 0], 1.0, 1.0, inertia, [0, 0, 0], dt);
+    expect(Number.isFinite(piFlip.torque[0]) && Number.isFinite(piFlip.torque[1]) && Number.isFinite(piFlip.torque[2])).toBe(true);
   });
 
   it('resets group history and log scales when storeRigidHistory receives non-finite newLogScale', async () => {

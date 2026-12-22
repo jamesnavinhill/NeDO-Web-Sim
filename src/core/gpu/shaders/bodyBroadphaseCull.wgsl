@@ -32,6 +32,7 @@ const CULL_OVERFLOW: u32 = 0xffffffffu;
 const META_DISABLED: u32 = 1u;
 const META_INACTIVE: u32 = 2u;
 const META_ALLOW_SELF: u32 = 4u;
+const META_ANIMATED: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> params: BroadphaseParams;
 @group(0) @binding(1) var<storage, read> bodyAabbs: array<vec4<f32>>;
@@ -151,8 +152,9 @@ fn cull_body_broadphase(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // Also check if a moving kinematic analytic collider swept into a sleeping body
+  let isAnimated = (bMeta & META_ANIMATED) != 0u;
   let nCol = params.numColliders;
-  if (isInactive && !shouldWake && params.sleepingEnabled != 0u) {
+  if (isInactive && !isAnimated && !shouldWake && params.sleepingEnabled != 0u) {
     for (var cIdx = 0u; cIdx < nCol; cIdx = cIdx + 1u) {
       let col = colliders[cIdx];
       if (col.info.y < 0.5) { continue; }
@@ -227,8 +229,8 @@ fn cull_body_broadphase(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicMax(&refreshFlag[0u], 1u);
   }
 
-  // 2. Analytic collider AABB + mask culling (skip work for still-sleeping bodies)
-  if (!activeNow) {
+  // 2. Analytic collider AABB + mask culling (skip work for still-sleeping or animated character bodies)
+  if (!activeNow || isAnimated) {
     bodyCull[cullBase + 0u] = 0u;
     return;
   }

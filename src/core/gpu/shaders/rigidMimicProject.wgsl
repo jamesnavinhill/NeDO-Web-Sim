@@ -239,7 +239,8 @@ fn rigid_project_mimics() {
       for (var k = 0u; k < nUniq; k = k + 1u) {
         let bu = u32(bIds[k]);
         let dw = uWorld[k] * lam;
-        let pos = bodyPose[bu * 2u].xyz;
+        let p4 = bodyPose[bu * 2u];
+        let pos = p4.xyz;
         let rot = bodyPose[bu * 2u + 1u];
         let com = bodyMassProps[bu * 7u].xyz;
         let comW = pos + quat_rot(rot, com);
@@ -253,7 +254,7 @@ fn rigid_project_mimics() {
         }
         let rotNew = quat_norm(quat_mul(dq, rot));
         let posNew = comW - quat_rot(rotNew, com);
-        bodyPose[bu * 2u] = vec4<f32>(posNew, 0.0);
+        bodyPose[bu * 2u] = vec4<f32>(posNew, p4.w);
         bodyPose[bu * 2u + 1u] = rotNew;
       }
     }

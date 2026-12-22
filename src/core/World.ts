@@ -324,6 +324,7 @@ function packVertexFlags(
 interface InternalSpring {
   id: number;
   body: InternalBodyRecord;
+  surfaceBody?: InternalBodyRecord;
   localVerts: [number, number, number, number];
   weights: [number, number, number, number];
   target: [number, number, number];
@@ -2172,6 +2173,10 @@ export class NedoWorld implements World {
         rec.aabbGpuEpoch = -1;
         rec.flagsDirty = true;
         world.bodyFlagsDirty = true;
+        if (world.surfaceAttachments.some((a) => a.body === rec || a.surfaceBody === rec)) {
+          world.surfAttDirty = true;
+          world.constraintsDirty = true;
+        }
         if (enabled) {
           world.wakeGroup(rec.solverGroup);
         } else if (world.sleepingCfg.enabled) {
@@ -3203,18 +3208,20 @@ export class NedoWorld implements World {
     }
     this.springs = this.springs.filter((s) => s.body !== rec);
     if (this.surfaceAttachments.length > 0) {
-      let removedAny = false;
+      let removedAttSprings: Set<InternalSpring> | null = null;
       for (let i = 0; i < this.surfaceAttachments.length; i++) {
         const a = this.surfaceAttachments[i];
         if (a.body === rec || a.surfaceBody === rec) {
           a.enabled = false;
           a.disposed = true;
           a.spring.enabled = false;
-          removedAny = true;
+          if (!removedAttSprings) removedAttSprings = new Set();
+          removedAttSprings.add(a.spring);
         }
       }
-      if (removedAny) {
-        this.springs = this.springs.filter((s) => s.enabled || this.surfaceAttachments.every((a) => a.spring !== s));
+      if (removedAttSprings) {
+        const toDrop = removedAttSprings;
+        this.springs = this.springs.filter((s) => !toDrop.has(s));
         this.surfaceAttachments = this.surfaceAttachments.filter((a) => !a.disposed);
         this.surfAttDirty = true;
       }
@@ -4446,6 +4453,7 @@ export class NedoWorld implements World {
     const spring: InternalSpring = {
       id: this.nextId++,
       body: bodyRec,
+      surfaceBody: surfRec,
       localVerts: [desc.vertexIndex, 0, 0, 0],
       weights: [1, 0, 0, 0],
       target: [tx, ty, tz],
@@ -4500,6 +4508,9 @@ export class NedoWorld implements World {
       },
       setLocalOffset(offset: Vec3Tuple) {
         if (att.disposed || world._isDisposed) return;
+        if (!Number.isFinite(offset[0]) || !Number.isFinite(offset[1]) || !Number.isFinite(offset[2])) {
+          throw new ConfigValidationError('SurfaceAttachment localOffset must be finite.');
+        }
         att.localOffset[0] = offset[0];
         att.localOffset[1] = offset[1];
         att.localOffset[2] = offset[2];
@@ -5712,9 +5723,10 @@ export class NedoWorld implements World {
           this.springScratch[o + 10] = s.weights[2];
           this.springScratch[o + 11] = s.weights[3];
           // vec4 3: extra (maxForce, damping, enabled, 0)
+          const spEnabled = s.enabled && s.body.enabled && (!s.surfaceBody || s.surfaceBody.enabled);
           this.springScratch[o + 12] = s.maxForce;
           this.springScratch[o + 13] = s.damping;
-          this.springScratch[o + 14] = s.enabled ? 1 : 0;
+          this.springScratch[o + 14] = spEnabled ? 1 : 0;
           this.springScratch[o + 15] = 0;
         }
         const stU32 = this.stitchScratchU32;
@@ -5745,7 +5757,7 @@ export class NedoWorld implements World {
             k: s.stiffness,
             maxForce: s.maxForce,
             damping: s.damping,
-            enabled: s.enabled,
+            enabled: s.enabled && s.body.enabled && (!s.surfaceBody || s.surfaceBody.enabled),
           };
         });
         this.cpuState.stitches = this.stitches

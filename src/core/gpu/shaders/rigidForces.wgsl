@@ -99,7 +99,7 @@ fn rigid_inertia_force(@builtin(global_invocation_id) gid: vec3<u32>) {
   var coeff = 1.0 / 12.0 + (angle * angle) / 720.0;
   if (angle > 0.1) {
     let half = 0.5 * angle;
-    coeff = (1.0 - half / tan(half)) / (angle * angle);
+    coeff = (1.0 - half * cos(half) / sin(half)) / (angle * angle);
   }
   let iTheta = vec3<f32>(dot(i0, theta), dot(i1, theta), dot(i2, theta));
   let turn = cross(theta, iTheta);

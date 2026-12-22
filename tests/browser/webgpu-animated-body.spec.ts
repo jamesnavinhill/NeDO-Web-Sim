@@ -278,4 +278,61 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
       expect(res.f16MaxDiff).toBeLessThan(1.5e-3);
     }
   });
+
+  test('ignores overlapping analytic colliders on AnimatedBody and preserves pinnedVertices parity with CPU-ref on WebGPU', async ({
+    page,
+  }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const gpuErrors: string[] = [];
+      const opts = {
+        gravity: [0, -9.81, 0] as const,
+        fixedDt: 1 / 300,
+        solverIterations: 5,
+        contact: { dat: true, analyticSurfaceContact: true, selfContact: true },
+      };
+      const cpuW = await Nedo.createWorld({ ...opts, backend: 'cpu-ref' });
+      const gpuW = await Nedo.createWorld({ ...opts, backend: 'webgpu', precision: 'fp32' });
+      gpuW.device!.onuncapturederror = (e) => gpuErrors.push(e.error.message);
+
+      for (const w of [cpuW, gpuW]) {
+        w.addCollider({ type: 'plane', normal: [0, 1, 0], offset: 0.35 });
+        w.addCollider({ type: 'sphere', center: [0, 0.2, 0], radius: 0.15 });
+      }
+      const grid = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 2, segmentsY: 2, center: [0, 0.2, 0] });
+      const cpuAnim = cpuW.addAnimatedBody({
+        positions: grid.positions,
+        triangles: grid.triangles,
+        targetStiffness: 200,
+        pinnedVertices: [0],
+      });
+      const gpuAnim = gpuW.addAnimatedBody({
+        positions: grid.positions,
+        triangles: grid.triangles,
+        targetStiffness: 200,
+        pinnedVertices: [0],
+      });
+
+      const next = new Float32Array(grid.positions);
+      for (let i = 0; i < next.length; i += 3) next[i + 1] -= 0.03;
+      cpuAnim.setTargetPositions(next, { teleport: true });
+      gpuAnim.setTargetPositions(next, { teleport: true });
+      cpuW.step(6);
+      gpuW.step(6);
+
+      const [cp, gp] = await Promise.all([cpuAnim.readPositions(), gpuAnim.readPositions()]);
+      let maxDiff = 0;
+      for (let i = 0; i < cp.length; i++) maxDiff = Math.max(maxDiff, Math.abs(cp[i] - gp[i]));
+      const pinnedY = gp[1];
+      const centerY = gp[4 * 3 + 1];
+      cpuW.dispose();
+      gpuW.dispose();
+      return { gpuErrors, maxDiff, pinnedY, centerY };
+    });
+
+    expect(res.gpuErrors).toEqual([]);
+    expect(res.maxDiff).toBeLessThan(1e-4);
+    expect(Math.abs(res.pinnedY - 0.2)).toBeLessThan(1e-5);
+    expect(Math.abs(res.centerY - 0.17)).toBeLessThan(2e-3);
+  });
 });

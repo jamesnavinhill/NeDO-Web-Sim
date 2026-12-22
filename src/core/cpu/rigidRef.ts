@@ -836,9 +836,10 @@ export function evalBodyInertiaForce(
   const theta = quatToRotVec(relativeRotation(rot, inertiaRot));
   const angle = Math.hypot(theta[0], theta[1], theta[2]);
   // Differentiate 0.5 / dt^2 * ||log(R^T R_star)||_I^2 via inverse-transpose of SO(3) left Jacobian.
+  const half = 0.5 * angle;
   const coeff =
     angle > 0.1
-      ? (1.0 - (0.5 * angle) / Math.tan(0.5 * angle)) / (angle * angle)
+      ? (1.0 - (half * Math.cos(half)) / Math.sin(half)) / (angle * angle)
       : 1.0 / 12.0 + (angle * angle) / 720.0;
   const iTheta = mat3MulVec(inertia, theta);
   const turn = cross3(theta, iTheta);

@@ -900,7 +900,7 @@ export function stepCpuReference(
     disp: Float32Array,
     o: number,
   ): void => {
-    if (state.colliders.length === 0) return;
+    if (state.colliders.length === 0 || state.masses[vid] < 0) return;
     const minGap = 1e-5;
     let dx = disp[o], dy = disp[o + 1], dz = disp[o + 2];
 
@@ -1096,7 +1096,7 @@ export function stepCpuReference(
         const corrBuf = new Float32Array(N * 4);
         for (let f = 0; f < numFaces; f++) {
           const t0 = sf[f * 4], t1 = sf[f * 4 + 1], t2 = sf[f * 4 + 2];
-          if ((state.inactive && state.inactive[t0] !== 0) || (state.disabled && state.disabled[t0] !== 0)) {
+          if (state.masses[t0] < 0 || (state.inactive && state.inactive[t0] !== 0) || (state.disabled && state.disabled[t0] !== 0)) {
             continue;
           }
           const free0 = state.pinned[t0] === 0;
@@ -1590,6 +1590,15 @@ export function stepCpuReference(
       target[o + 2] = state.positions[o + 2];
       continue;
     }
+    if (state.pinned[i]) {
+      inertial[o] = state.pinTargets[o];
+      inertial[o + 1] = state.pinTargets[o + 1];
+      inertial[o + 2] = state.pinTargets[o + 2];
+      target[o] = state.pinTargets[o];
+      target[o + 1] = state.pinTargets[o + 1];
+      target[o + 2] = state.pinTargets[o + 2];
+      continue;
+    }
     if (state.masses[i] < 0 && animPrev && animNext) {
       const ptx = animPrev[o], pty = animPrev[o + 1], ptz = animPrev[o + 2];
       const tSubX = ptx + animAlpha * (animNext[o] - ptx);
@@ -1604,15 +1613,6 @@ export function stepCpuReference(
       target[o] = state.positions[o] + (tSubX - ptx);
       target[o + 1] = state.positions[o + 1] + (tSubY - pty);
       target[o + 2] = state.positions[o + 2] + (tSubZ - ptz);
-      continue;
-    }
-    if (state.pinned[i]) {
-      inertial[o] = state.pinTargets[o];
-      inertial[o + 1] = state.pinTargets[o + 1];
-      inertial[o + 2] = state.pinTargets[o + 2];
-      target[o] = state.pinTargets[o];
-      target[o + 1] = state.pinTargets[o + 1];
-      target[o + 2] = state.pinTargets[o + 2];
       continue;
     }
     const damp = state.dampingRates[i] > 0 ? Math.exp(-state.dampingRates[i] * dt) : 1.0;

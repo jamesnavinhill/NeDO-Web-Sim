@@ -30,7 +30,7 @@ fn anim_body_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let curFlags = candPin[i].w;
   let flags = bitcast<u32>(curFlags);
-  if ((flags & 0x8000u) != 0u) { return; }
+  if ((flags & 0x8000u) != 0u || (flags & 1u) != 0u) { return; }
 
   let prevT = animPrevTarget[i].xyz;
   let nextT = animNextTarget[i].xyz;
