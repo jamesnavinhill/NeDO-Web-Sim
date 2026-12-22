@@ -125,27 +125,27 @@
         </div>
 
         <div class="ctl">
-          <div class="row"><span>Garment Fit</span></div>
+          <div class="row"><span>Dress Silhouette</span></div>
           <div class="seg2">
-            <button class="act style-btn on" data-style="bodice" type="button">Fitted Bodice</button>
-            <button class="act style-btn" data-style="corset" type="button">Bustier Corset</button>
+            <button class="act style-btn on" data-style="dress" type="button">Sheath Dress</button>
+            <button class="act style-btn" data-style="corset" type="button">Cinched Dress</button>
           </div>
         </div>
 
         <div class="ctl">
           <div class="row">
-            <label for="skin-stiff">Tissue Firmness</label>
-            <output id="stiff-out">22 N/m</output>
+            <label for="skin-stiff">Body Softness</label>
+            <output id="stiff-out">16 N/m</output>
           </div>
-          <input id="skin-stiff" type="range" min="8" max="120" step="2" value="22" />
+          <input id="skin-stiff" type="range" min="8" max="80" step="2" value="16" />
         </div>
 
         <div class="ctl">
           <div class="row">
-            <label for="cloth-tension">Fabric Tension</label>
-            <output id="tension-out">95 N/m</output>
+            <label for="cloth-tension">Cloth Rigidity</label>
+            <output id="tension-out">190 N/m</output>
           </div>
-          <input id="cloth-tension" type="range" min="35" max="180" step="5" value="95" />
+          <input id="cloth-tension" type="range" min="80" max="320" step="10" value="190" />
         </div>
 
         <div class="ctl">
@@ -158,7 +158,7 @@
         </div>
 
         <div class="buttons">
-          <button id="pull-btn" class="act wide primary" type="button">Pull Garment</button>
+          <button id="pull-btn" class="act wide primary" type="button">Pull Dress</button>
           <button id="pause-btn" class="act" type="button">Pause</button>
           <button id="reset-btn" class="act" type="button">Reset</button>
         </div>
@@ -167,7 +167,7 @@
       </div>
     </details>
 
-    <div id="hint">Drag the garment to pull &amp; deform the body · Drag backdrop to orbit</div>
+    <div id="hint">Drag the dress to pull &amp; visibly deform the body · Drag backdrop to orbit</div>
     <div id="stats">— fps</div>
     <script type="module" src="./main.ts"></script>
   </body>

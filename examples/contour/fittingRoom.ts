@@ -170,15 +170,15 @@ export async function createFittingRoom(): Promise<FittingRoom> {
   scene.environment = envMap;
   scene.environmentIntensity = 0.72;
 
-  // Editorial 3/4 portrait camera: frames full head with clean headroom, shoulders, fitted bodice,
-  // waist & upper thighs shifted slightly left of center for clean HUD breathing room.
+  // Editorial 3/4 portrait camera: frames full head, shoulder straps, waist, hips, and mid-thigh dress hem
+  // shifted slightly left of center for clean HUD breathing room.
   const camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.05, 40);
-  camera.position.set(0.42, 1.26, 2.12);
+  camera.position.set(0.46, 1.18, 2.34);
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.dampingFactor = 0.065;
-  controls.target.set(0.12, 1.16, 0.0);
+  controls.target.set(0.11, 1.08, 0.0);
   controls.minDistance = 0.65;
   controls.maxDistance = 3.6;
   controls.minPolarAngle = 0.22;

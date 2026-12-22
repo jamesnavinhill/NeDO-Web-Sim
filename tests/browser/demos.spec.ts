@@ -923,20 +923,30 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       nanEvents: number;
       torsoVertCount: number;
       garmentVertCount: number;
-      style: 'bodice' | 'corset';
+      style: 'dress' | 'corset';
       grabbing: boolean;
       bindingModes: () => string[];
       setDeformable: (on: boolean) => void;
       setView: (v: 'studio' | 'sheer' | 'indent') => void;
-      setGarment: (s: 'bodice' | 'corset') => void;
+      setGarment: (s: 'dress' | 'corset') => void;
       setRegularization: (m: 'membrane' | 'laplacian' | 'none') => void;
       setPaused: (p: boolean) => void;
       startPullDemo: () => void;
       releaseGrab: () => void;
+      pullAtWorldDelta: (
+        startY: number,
+        delta: [number, number, number],
+        substeps?: number,
+        bypassTargetClamp?: boolean,
+      ) => Promise<{
+        pen: { minClearanceMm: number; penetratedClothVerts: number; minColliderClearanceMm: number; maxBoundaryGapMm: number };
+        metrics: { maxDeviationM: number; meanDeviationM: number; indentedVertexCount: number };
+        diag: { nanDetected: boolean; vtOverflow: number; eeOverflow: number };
+      } | null>;
       getGarmentScreenPoint: () => { x: number; y: number } | null;
       stepFixed: (n: number) => Promise<void>;
       readMetrics: () => Promise<{ maxDeviationM: number; meanDeviationM: number; indentedVertexCount: number }>;
-      checkPenetration: () => Promise<{ minClearanceMm: number; penetratedClothVerts: number; maxBoundaryGapMm: number }>;
+      checkPenetration: () => Promise<{ minClearanceMm: number; penetratedClothVerts: number; minColliderClearanceMm: number; maxBoundaryGapMm: number }>;
       diagnostics: () => Promise<{ nanDetected: boolean; vtOverflow: number; eeOverflow: number }>;
       reset: () => void;
       renderNow: () => void;
@@ -1050,9 +1060,49 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       await page.screenshot({ path: `${captureDir}/contour-corset.png` });
     }
 
+    // 3. Adversarial anti-pull-through test: yank the upper chest/waist cloth straight INTO and UPWARD through the figure!
+    // Must NEVER push cloth through the body, pull out a body-mesh spike, or overflow VT/EE pair buffers.
+    const advRes = await page.evaluate(async () => {
+      const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.setGarment('dress');
+      c.setView('studio');
+      await c.stepFixed(40);
+      // Violent inward thrust straight through waist toward spine (even bypassing pointer clamp!)
+      const inwardRaw = await c.pullAtWorldDelta(1.20, [0.0, 0.0, -0.32], 120, true);
+      c.renderNow();
+      return { inwardRaw };
+    });
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/contour-adv-inward.png` });
+    }
+    const advUpRes = await page.evaluate(async () => {
+      const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.releaseGrab();
+      c.setGarment('dress');
+      await c.stepFixed(40);
+      // Violent upward + backward yank across upper chest & collarbone (reproducing open-rim pull-out failure!)
+      const upward = await c.pullAtWorldDelta(1.34, [-0.08, 0.24, -0.22], 120, false);
+      c.renderNow();
+      return { upward };
+    });
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/contour-adv-upward.png` });
+    }
+
     page.off('pageerror', onPageErr);
     page.off('console', onConsole);
     await page.goto('about:blank');
+
+    console.log('[CONTOUR METRICS]', {
+      restMaxMm: +(restRes.metrics.maxDeviationM * 1000).toFixed(1),
+      grabMaxMm: +(grabRes.metrics.maxDeviationM * 1000).toFixed(1),
+      rigidMaxMm: +(afterRes.rigidMetrics.maxDeviationM * 1000).toFixed(1),
+      corsetMaxMm: +(afterRes.corsetMetrics.maxDeviationM * 1000).toFixed(1),
+      advInwardMaxMm: +(advRes.inwardRaw!.metrics.maxDeviationM * 1000).toFixed(1),
+      advInwardPen: advRes.inwardRaw!.pen,
+      advUpwardMaxMm: +(advUpRes.upward!.metrics.maxDeviationM * 1000).toFixed(1),
+      advUpwardPen: advUpRes.upward!.pen,
+    });
 
     expect(pageErrors, 'pageErrors on contour').toEqual([]);
     expect(consoleErrors, 'consoleErrors on contour').toEqual([]);
@@ -1060,7 +1110,7 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
     expect(afterRes.nanEvents).toBe(0);
     expect(restRes.bindingModes).toEqual(['webgpu-direct', 'webgpu-direct']);
     expect(restRes.torsoVertCount).toBeGreaterThan(2000);
-    expect(restRes.garmentVertCount).toBeGreaterThan(900);
+    expect(restRes.garmentVertCount).toBeGreaterThan(1100);
     expect(restRes.diag.nanDetected).toBe(false);
     expect(restRes.diag.vtOverflow).toBe(0);
     expect(restRes.diag.eeOverflow).toBe(0);
@@ -1076,25 +1126,40 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
     expect(grabRes.pen.maxBoundaryGapMm, 'grab torso seam gap (mm)').toBeLessThan(0.1);
     expect(afterRes.corsetPen.maxBoundaryGapMm, 'corset torso seam gap (mm)').toBeLessThan(0.1);
 
-    // Natural fitted rest indentation (> 2 mm and physically bounded < 35 mm)
-    expect(restRes.metrics.maxDeviationM, 'rest fitted indentation (m)').toBeGreaterThan(0.002);
-    expect(restRes.metrics.maxDeviationM, 'rest fitted indentation bounded (m)').toBeLessThan(0.035);
-    expect(restRes.metrics.indentedVertexCount).toBeGreaterThan(60);
+    // Natural fitted rest indentation (> 4 mm and physically bounded < 45 mm)
+    expect(restRes.metrics.maxDeviationM, 'rest fitted indentation (m)').toBeGreaterThan(0.004);
+    expect(restRes.metrics.maxDeviationM, 'rest fitted indentation bounded (m)').toBeLessThan(0.045);
+    expect(restRes.metrics.indentedVertexCount).toBeGreaterThan(100);
 
-    // Interactive pointer grab pulls garment taut and visibly increases body deformation!
+    // Interactive pointer grab pulls stiff dress taut and DRAMATICALLY increases visible body deformation!
     expect(grabRes.grabbing, 'pointer grab engaged').toBe(true);
     expect(grabRes.metrics.maxDeviationM, 'grab increases body deformation (m)').toBeGreaterThan(
-      restRes.metrics.maxDeviationM + 0.0025,
+      Math.max(restRes.metrics.maxDeviationM + 0.004, 0.014),
     );
     expect(grabRes.metrics.maxDeviationM, 'grab body deformation stays bounded (m)').toBeLessThan(0.065);
     expect(afterRes.grabbingAfterUp, 'pointer release ends grab').toBe(false);
+
+    // Adversarial inward & upward pulls: zero pull-through, zero overflows, zero inside-out spikes (< 60 mm)!
+    expect(advRes.inwardRaw).not.toBeNull();
+    expect(advRes.inwardRaw!.diag.nanDetected).toBe(false);
+    expect(advRes.inwardRaw!.diag.vtOverflow).toBe(0);
+    expect(advRes.inwardRaw!.diag.eeOverflow).toBe(0);
+    expect(advRes.inwardRaw!.pen.minColliderClearanceMm, 'inward pull never penetrates inner core').toBeGreaterThan(-4.0);
+    expect(advRes.inwardRaw!.metrics.maxDeviationM, 'inward pull stopped by skeletal core (< 55 mm)').toBeLessThan(0.055);
+
+    expect(advUpRes.upward).not.toBeNull();
+    expect(advUpRes.upward!.diag.nanDetected).toBe(false);
+    expect(advUpRes.upward!.diag.vtOverflow).toBe(0);
+    expect(advUpRes.upward!.diag.eeOverflow).toBe(0);
+    expect(advUpRes.upward!.pen.minColliderClearanceMm, 'upward pull never penetrates chest/collarbone').toBeGreaterThan(-4.0);
+    expect(advUpRes.upward!.metrics.maxDeviationM, 'upward pull never drags out a body spike (< 55 mm)').toBeLessThan(0.055);
 
     // Rigid mode suppresses indentation sharply compared to Deformable mode
     expect(afterRes.rigidMetrics.maxDeviationM, 'rigid mode suppresses indentation').toBeLessThan(
       restRes.metrics.maxDeviationM * 0.35,
     );
     // Corset swap produces strong clean indentation
-    expect(afterRes.corsetMetrics.maxDeviationM, 'corset indentation (m)').toBeGreaterThan(0.003);
-    expect(afterRes.corsetMetrics.maxDeviationM, 'corset indentation bounded (m)').toBeLessThan(0.040);
+    expect(afterRes.corsetMetrics.maxDeviationM, 'corset indentation (m)').toBeGreaterThan(0.005);
+    expect(afterRes.corsetMetrics.maxDeviationM, 'corset indentation bounded (m)').toBeLessThan(0.050);
   });
 });

@@ -1,18 +1,22 @@
 /**
  * Standalone human figure loader (`../dancer/dancer-model.glb`) and watertight
- * deformable torso extractor for Contour.
+ * deformable torso extractor + full anatomical collider armature for Contour.
  *
  * - Reuses ONLY the GLB human mesh asset (zero dance clips or dancer-demo code).
  * - Poses the Mixamo skeleton into a calm, unobstructed editorial A-pose so
- *   the entire bust, ribs, waist, flanks, and upper hips are accessible 360°
+ *   the shoulders, bust, ribs, waist, hips, and mid-thighs are accessible 360°
  *   for interactive garment grabbing & soft-tissue deformation.
- * - Extracts the torso/waist/pelvis patch (`by in [0.49, 0.765]`), removes those
+ * - Extracts the torso/waist/pelvis patch (`by in [0.485, 0.790]`), removes those
  *   triangles from the static `SkinnedMesh` (zero z-fighting), welds UV seams,
  *   and pins the exact top & bottom open boundary rings (`pinnedVertices`) so
- *   `nnReduce` `group_rms` stays completely clean while seams stay 0.000 mm watertight.
- * - Evaluates subtle optional breathing targets + boundary pin targets with zero
- *   per-frame allocations, and renders sculptural warm alabaster skin with a live
- *   TSL millimeter indentation contour map.
+ *   seams stay 0.000 mm watertight.
+ * - Builds a complete, gap-free two-layer analytic collider rig:
+ *     1) Flush static colliders sealing the head, neck, collarbones, shoulders,
+ *        upper arms, pelvic bridge, and both thighs down to the knees.
+ *     2) Inset inner skeletal-core colliders inside the deformable torso cavity
+ *        (inset ~2.8–4.0 cm beneath resting skin) so soft tissue yields deeply
+ *        and visibly (~25–35 mm) before stopping solidly on bone — making it
+ *        physically impossible to pull cloth through the body or out the back.
  */
 import * as THREE from 'three/webgpu';
 import {
@@ -32,35 +36,44 @@ import { PLINTH_TOP_Y } from './fittingRoom.ts';
 
 export const FIGURE_SCALE = 1.70;
 
-/** Bind-pose normalized Y range covering full hips -> waist -> upper bust, cleanly clear of armpits. */
-const TORSO_BIND_Y_MIN = 0.475;
-const TORSO_BIND_Y_MAX = 0.785;
+/** Bind-pose normalized Y range covering full hips -> waist -> upper bust, cleanly clear of armpits & crotch. */
+const TORSO_BIND_Y_MIN = 0.485;
+const TORSO_BIND_Y_MAX = 0.790;
 
 export interface StaticBodyColliderSpec {
   readonly a: [number, number, number];
   readonly b: [number, number, number];
   readonly radius: number;
+  readonly label: string;
 }
 
 export interface FittingFigure {
   readonly root: THREE.Group;
   readonly skinnedMesh: THREE.SkinnedMesh;
-  /** Welded initial posed world-space vertex positions [V * 3]. */
+  /** Welded initial posed world-space deformable torso vertex positions [V * 3]. */
   readonly initialPositions: Float32Array;
-  /** Welded 2-manifold triangle indices [T * 3]. */
+  /** Welded 2-manifold deformable torso triangle indices [T * 3]. */
   readonly triangles: Uint32Array;
+  /** Full non-arm posed figure mesh positions [Vf * 3] for raycasting mid-thigh skirt & shoulder straps. */
+  readonly fullBodyPositions: Float32Array;
+  /** Full non-arm posed figure triangle indices [Tf * 3]. */
+  readonly fullBodyTriangles: Uint32Array;
   /** Exact open top/bottom boundary ring indices locked via `pinnedVertices` (0.000 mm seam gap). */
   readonly boundaryVertices: Uint32Array;
-  /** Gentle interior anatomical compliance weights (ring 1-2 transition -> soft waist/flanks). */
+  /** Soft interior anatomical compliance weights (plush waist/flanks/midriff -> smooth seam transition). */
   readonly vertexStiffnessScale: Float32Array;
   /** Live deformable torso mesh bound directly to `AnimatedBody`. */
   readonly torsoMesh: THREE.Mesh;
   /** Live uniform controlling TSL millimeter indentation contour map blend [0..1]. */
   readonly indentMapUniform: { value: number };
-  /** Protective static capsules on upper thighs & chest/shoulders outside the deformable patch. */
+  /** Complete gap-free static outer + inset inner skeletal-core capsules sealing the entire figure. */
   readonly guardColliders: readonly StaticBodyColliderSpec[];
   /** Evaluates subtle breathing pose and fills `outTargets` (V*3) and `outBoundaryTargets` (B*3). */
   evaluatePose(timeSec: number, breathEnabled: boolean, outTargets: Float32Array, outBoundaryTargets: Float32Array): void;
+  /** Projects any point strictly outside the anatomical skeletal/static core capsules with extra clearance. */
+  clampOutsideCore(pt: THREE.Vector3, extraMargin?: number): void;
+  /** Signed distance to the nearest capsule in `guardColliders` (positive = outside). */
+  signedDistanceToColliders(x: number, y: number, z: number): number;
   /** Current world-space target buffer (V*3) mirrored onto `aTargetPos` for live GPU heatmap & metrics. */
   readonly currentTargets: Float32Array;
   dispose(): void;
@@ -83,6 +96,27 @@ function rotateBoneWorld(bone: THREE.Bone | undefined, axis: [number, number, nu
   _qWorldAxis.setFromAxisAngle(_vAxis, radians);
   bone.quaternion.copy(_qParentInv).multiply(_qWorldAxis).multiply(_qBoneWorld).normalize();
   bone.updateMatrixWorld(true);
+}
+
+function capsuleSignedDistance(
+  px: number,
+  py: number,
+  pz: number,
+  c: StaticBodyColliderSpec,
+): { dist: number; nx: number; ny: number; nz: number; cx: number; cy: number; cz: number } {
+  const ax = c.a[0], ay = c.a[1], az = c.a[2];
+  const abx = c.b[0] - ax, aby = c.b[1] - ay, abz = c.b[2] - az;
+  const ab2 = abx * abx + aby * aby + abz * abz;
+  const t = ab2 > 1e-12 ? Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / ab2)) : 0;
+  const cx = ax + abx * t;
+  const cy = ay + aby * t;
+  const cz = az + abz * t;
+  const dx = px - cx, dy = py - cy, dz = pz - cz;
+  const len = Math.hypot(dx, dy, dz);
+  if (len > 1e-7) {
+    return { dist: len - c.radius, nx: dx / len, ny: dy / len, nz: dz / len, cx, cy, cz };
+  }
+  return { dist: -c.radius, nx: 0, ny: 0, nz: 1, cx, cy, cz };
 }
 
 export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigure> {
@@ -126,8 +160,7 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     bones.set(b.name.replace(/^mixamorig[:_]?/i, ''), b);
   }
 
-  // Start cleanly in bind pose, then apply a poised editorial fitting-studio A-pose:
-  // arms naturally lowered ~48 deg away from horizontal, gently bent elbows, hands clear of hips!
+  // Calm editorial fitting-studio A-pose: arms naturally lowered ~48 deg with wide clearance around waist/thighs.
   skeleton.pose();
   root.updateMatrixWorld(true);
 
@@ -142,11 +175,8 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   const neck = bones.get('Neck');
   const head = bones.get('Head');
 
-  // Lower arms naturally to a relaxed fitting-studio A-pose (~50 deg down from T-pose),
-  // leaving generous ~25 cm clearance around the waist & hips so grabbing is completely unobstructed.
   rotateBoneWorld(leftArm, [0, 0, -1], 0.84);
   rotateBoneWorld(rightArm, [0, 0, 1], 0.84);
-  // Slight organic outward elbow relaxation + slight forward poise
   rotateBoneWorld(leftArm, [0, 1, 0], 0.08);
   rotateBoneWorld(rightArm, [0, -1, 0], 0.08);
   rotateBoneWorld(leftForeArm, [0, 1, 0], 0.22);
@@ -155,7 +185,6 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   rotateBoneWorld(rightForeArm, [0, 0, 1], 0.14);
   rotateBoneWorld(leftHand, [0, 0, 1], 0.10);
   rotateBoneWorld(rightHand, [0, 0, -1], 0.10);
-  // Subtle poised head & neck turn toward the 3/4 portrait camera
   rotateBoneWorld(neck, [0, 1, 0], 0.08);
   rotateBoneWorld(head, [0, 1, 0], 0.10);
   rotateBoneWorld(head, [1, 0, 0], 0.04);
@@ -163,23 +192,22 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   root.updateMatrixWorld(true);
   skeleton.update();
 
-  // Save base quaternions of spine1/spine2 for subtle breathing oscillation
   const spine1BaseQ = spine1 ? spine1.quaternion.clone() : new THREE.Quaternion();
   const spine2BaseQ = spine2 ? spine2.quaternion.clone() : new THREE.Quaternion();
   const leftArmBaseQ = leftArm ? leftArm.quaternion.clone() : new THREE.Quaternion();
   const rightArmBaseQ = rightArm ? rightArm.quaternion.clone() : new THREE.Quaternion();
 
-  // Sculptural warm bisque / alabaster skin finish: high shadow contrast for indentation relief
-  const skinBaseHex = 0xd9c6b4;
-  const skinSheenHex = 0xf4e8dc;
+  // Warm sculptural alabaster skin finish with raking shadow contrast so body indentation reads immediately
+  const skinBaseHex = 0xdac7b5;
+  const skinSheenHex = 0xf5eae0;
   const staticSkinMat = new THREE.MeshPhysicalNodeMaterial({
     color: new THREE.Color(skinBaseHex),
     metalness: 0.02,
-    roughness: 0.48,
+    roughness: 0.46,
     clearcoat: 0.06,
-    clearcoatRoughness: 0.58,
+    clearcoatRoughness: 0.56,
     sheen: 0.26,
-    sheenRoughness: 0.62,
+    sheenRoughness: 0.60,
     sheenColor: new THREE.Color(skinSheenHex),
     side: THREE.FrontSide,
   });
@@ -187,7 +215,6 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   skinned.material = staticSkinMat;
   if (oldMat && !Array.isArray(oldMat)) oldMat.dispose();
 
-  // Extract deformable torso triangles (hips -> waist -> bust, excluding arms cleanly via skin weights)
   const geom = skinned.geometry;
   const posAttr = geom.attributes.position as THREE.BufferAttribute;
   const idxAttr = geom.getIndex();
@@ -206,20 +233,57 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   });
 
   const srcVertCount = posAttr.count;
+  const isArmVert = new Uint8Array(srcVertCount);
   const inTorsoVert = new Uint8Array(srcVertCount);
   for (let i = 0; i < srcVertCount; i++) {
-    const by = posAttr.getY(i);
-    if (by < TORSO_BIND_Y_MIN || by > TORSO_BIND_Y_MAX) continue;
     let armW = 0;
     if (armBoneIndices.has(skinIdxAttr.getX(i))) armW += skinWgtAttr.getX(i);
     if (armBoneIndices.has(skinIdxAttr.getY(i))) armW += skinWgtAttr.getY(i);
     if (armBoneIndices.has(skinIdxAttr.getZ(i))) armW += skinWgtAttr.getZ(i);
     if (armBoneIndices.has(skinIdxAttr.getW(i))) armW += skinWgtAttr.getW(i);
-    if (armW < 0.25) inTorsoVert[i] = 1;
+    if (armW >= 0.25) {
+      isArmVert[i] = 1;
+      continue;
+    }
+    const by = posAttr.getY(i);
+    if (by >= TORSO_BIND_Y_MIN && by <= TORSO_BIND_Y_MAX) {
+      inTorsoVert[i] = 1;
+    }
   }
 
   const srcIdx = idxAttr.array;
   const srcTriCount = srcIdx.length / 3;
+
+  // Build posed world-space full non-arm body mesh (legs, thighs, hips, torso, upper chest, shoulders, neck)
+  // BEFORE removing torso tris from `geom`, so garmentBuilder can raycast skirt + shoulder straps with exact accuracy!
+  root.updateMatrixWorld(true);
+  skeleton.update();
+  skinned.updateMatrixWorld(true);
+
+  const tmpV = new THREE.Vector3();
+  const allPosedPos = new Float32Array(srcVertCount * 3);
+  for (let i = 0; i < srcVertCount; i++) {
+    tmpV.fromBufferAttribute(posAttr, i);
+    skinned.applyBoneTransform(i, tmpV);
+    tmpV.applyMatrix4(skinned.matrixWorld);
+    allPosedPos[i * 3] = tmpV.x;
+    allPosedPos[i * 3 + 1] = tmpV.y;
+    allPosedPos[i * 3 + 2] = tmpV.z;
+  }
+
+  const fullBodyTrisList: number[] = [];
+  for (let t = 0; t < srcTriCount; t++) {
+    const a = srcIdx[t * 3];
+    const b = srcIdx[t * 3 + 1];
+    const c = srcIdx[t * 3 + 2];
+    if (!isArmVert[a] && !isArmVert[b] && !isArmVert[c]) {
+      fullBodyTrisList.push(a, b, c);
+    }
+  }
+  const fullBodyPositions = allPosedPos;
+  const fullBodyTriangles = Uint32Array.from(fullBodyTrisList);
+
+  // Extract largest connected component of deformable torso triangles
   const candTri = new Uint8Array(srcTriCount);
   const vertAdj: number[][] = Array.from({ length: srcVertCount }, () => []);
   for (let t = 0; t < srcTriCount; t++) {
@@ -234,7 +298,6 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     }
   }
 
-  // Keep only the single largest connected component of candidate triangles
   const triVisited = new Uint8Array(srcTriCount);
   let bestComp: number[] = [];
   const bfsQueue: number[] = [];
@@ -291,21 +354,12 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   }
   geom.setIndex(staticTris);
 
-  // Evaluate initial posed world positions and weld UV seams cleanly
-  root.updateMatrixWorld(true);
-  skeleton.update();
-  skinned.updateMatrixWorld(true);
-
-  const tmpV = new THREE.Vector3();
   const rawPos = new Float32Array(rawSrcVerts.length * 3);
   for (let i = 0; i < rawSrcVerts.length; i++) {
     const si = rawSrcVerts[i];
-    tmpV.fromBufferAttribute(posAttr, si);
-    skinned.applyBoneTransform(si, tmpV);
-    tmpV.applyMatrix4(skinned.matrixWorld);
-    rawPos[i * 3] = tmpV.x;
-    rawPos[i * 3 + 1] = tmpV.y;
-    rawPos[i * 3 + 2] = tmpV.z;
+    rawPos[i * 3] = allPosedPos[si * 3];
+    rawPos[i * 3 + 1] = allPosedPos[si * 3 + 1];
+    rawPos[i * 3 + 2] = allPosedPos[si * 3 + 2];
   }
 
   const welded = weldSurfaceMesh(rawPos, Uint32Array.from(rawTris), 1e-6);
@@ -344,9 +398,7 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     if (simToSrcVert[sv] === 0xffffffff) simToSrcVert[sv] = rawSrcVerts[r];
   }
 
-  // Topological open-boundary detection (incident to exactly 1 triangle):
-  // Ring 0 vertices are pinned via `pinnedVertices` (excluded from nnReduce group_rms!)
-  // for guaranteed 0.000 mm watertight mannequin seams without crushing interior compliance.
+  // Open boundary ring detection: Ring 0 is pinned via `pinnedVertices` for 0.000 mm watertight seams
   const edgeCnt = new Map<string, number>();
   const adj: number[][] = Array.from({ length: numVerts }, () => []);
   const numTris = triangles.length / 3;
@@ -373,14 +425,8 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
       const sep = key.indexOf(':');
       const u = Number(key.slice(0, sep));
       const v = Number(key.slice(sep + 1));
-      if (borderDist[u] < 0) {
-        borderDist[u] = 0;
-        ringQueue.push(u);
-      }
-      if (borderDist[v] < 0) {
-        borderDist[v] = 0;
-        ringQueue.push(v);
-      }
+      if (borderDist[u] < 0) { borderDist[u] = 0; ringQueue.push(u); }
+      if (borderDist[v] < 0) { borderDist[v] = 0; ringQueue.push(v); }
     }
   }
   const boundaryVertices = Uint32Array.from(ringQueue);
@@ -399,7 +445,8 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     }
   }
 
-  // Gentle anatomical compliance profile (max ratio <= 2.6x so NeDO group_rms stays well-conditioned!)
+  // Plush anatomical compliance profile: super-yielding waist, flanks, midriff & hips
+  // with smooth 2-ring collar transition to the watertight pinned seams (max ratio <= 2.4x).
   let minY = Infinity;
   let maxY = -Infinity;
   for (let i = 0; i < numVerts; i++) {
@@ -413,16 +460,15 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   for (let i = 0; i < numVerts; i++) {
     const d = borderDist[i];
     if (d === 0) {
-      vertexStiffnessScale[i] = 1.0; // Pinned cleanly via pinnedVertices
+      vertexStiffnessScale[i] = 1.0;
     } else if (d === 1) {
-      vertexStiffnessScale[i] = 2.2;
+      vertexStiffnessScale[i] = 1.85;
     } else if (d === 2) {
-      vertexStiffnessScale[i] = 1.4;
+      vertexStiffnessScale[i] = 1.20;
     } else {
-      // Yielding soft tissue across waist, flanks, lower abdomen & ribcage
       const fy = (welded.simPositions[i * 3 + 1] - minY) / spanY;
-      const waistSoft = Math.exp(-Math.pow((fy - 0.52) / 0.30, 2));
-      vertexStiffnessScale[i] = 1.2 - 0.42 * waistSoft; // 0.78x waist .. 1.2x upper bust/pelvis
+      const waistSoft = Math.exp(-Math.pow((fy - 0.50) / 0.34, 2));
+      vertexStiffnessScale[i] = 1.08 - 0.42 * waistSoft; // 0.66x plush waist/flanks .. 1.08x upper bust/pelvis
     }
   }
 
@@ -441,10 +487,9 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
 
   const uIndentMap = uniform(0.0);
   const dispM = length(positionLocal.sub(attribute('aTargetPos', 'vec3')));
-  // High-readability mm contour ramp: alabaster -> warm amber -> vermilion -> deep crimson + 2.5 mm contour lines
-  const tLow = smoothstep(float(0.0010), float(0.0065), dispM);
-  const tMid = smoothstep(float(0.0065), float(0.0150), dispM);
-  const tHigh = smoothstep(float(0.0150), float(0.0280), dispM);
+  const tLow = smoothstep(float(0.0012), float(0.0080), dispM);
+  const tMid = smoothstep(float(0.0080), float(0.0180), dispM);
+  const tHigh = smoothstep(float(0.0180), float(0.0320), dispM);
   const baseCol = color(skinBaseHex);
   const lowCol = color(0xebb854);
   const midCol = color(0xe05d28);
@@ -453,16 +498,16 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   const isoPhase = fract(dispM.mul(400.0)); // 1 crisp contour isoline per 2.5 mm
   const isoLine = smoothstep(float(0.09), float(0.0), isoPhase)
     .add(smoothstep(float(0.91), float(1.0), isoPhase))
-    .mul(smoothstep(float(0.0018), float(0.0040), dispM));
-  const heatCol = mix(rampCol, color(0x3a0c0a), isoLine.mul(0.5));
+    .mul(smoothstep(float(0.0020), float(0.0045), dispM));
+  const heatCol = mix(rampCol, color(0x3a0c0a), isoLine.mul(0.52));
 
   const torsoMat = new THREE.MeshPhysicalNodeMaterial({
     metalness: 0.02,
-    roughness: 0.48,
+    roughness: 0.46,
     clearcoat: 0.06,
-    clearcoatRoughness: 0.58,
+    clearcoatRoughness: 0.56,
     sheen: 0.26,
-    sheenRoughness: 0.62,
+    sheenRoughness: 0.60,
     sheenColor: new THREE.Color(skinSheenHex),
     side: THREE.FrontSide,
   });
@@ -476,8 +521,13 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   torsoMesh.frustumCulled = false;
   scene.add(torsoMesh);
 
-  // Protective static capsules on upper thighs & neck/shoulders so aggressive pulls
-  // never clip the cloth into the static limbs outside the deformable torso patch.
+  // Complete, gap-free two-layer anatomical collider armature derived from the posed skeleton:
+  //   Layer A: Flush outer colliders sealing static upper chest, collarbones, shoulders, neck, head,
+  //            upper arms, pelvic bridge, and both thighs down past the knees (so the mid-thigh dress
+  //            skirt & shoulder straps can never clip static limbs or slip over the top torso rim).
+  //   Layer B: Inset inner skeletal-core colliders inside the deformable torso cavity (inset ~2.8–4.0 cm
+  //            beneath resting skin) so cloth can indent soft tissue dramatically (~25–35 mm) while making
+  //            it physically impossible to pull cloth through the body and out the other side.
   const worldPosOf = (name: string): [number, number, number] | null => {
     const b = bones.get(name);
     if (!b) return null;
@@ -485,40 +535,131 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     return [tmpV.x, tmpV.y, tmpV.z];
   };
   const guardColliders: StaticBodyColliderSpec[] = [];
-  const pLThigh = worldPosOf('LeftUpLeg');
-  const pLKnee = worldPosOf('LeftLeg');
-  const pRThigh = worldPosOf('RightUpLeg');
-  const pRKnee = worldPosOf('RightLeg');
-  const pNeck = worldPosOf('Neck');
-  const pHead = worldPosOf('Head');
-  if (pLThigh && pLKnee) {
-    guardColliders.push({
-      a: [pLThigh[0], pLThigh[1] - 0.04, pLThigh[2]],
-      b: [
-        pLThigh[0] * 0.5 + pLKnee[0] * 0.5,
-        pLThigh[1] * 0.5 + pLKnee[1] * 0.5,
-        pLThigh[2] * 0.5 + pLKnee[2] * 0.5,
-      ],
-      radius: 0.072,
-    });
+  const pHips = worldPosOf('Hips') ?? [-0.003, 1.013, -0.030];
+  const pSpine1 = worldPosOf('Spine1') ?? [-0.003, 1.226, -0.030];
+  const pSpine2 = worldPosOf('Spine2') ?? [-0.003, 1.358, -0.043];
+  const pNeck = worldPosOf('Neck') ?? [-0.003, 1.518, -0.070];
+  const pHead = worldPosOf('Head') ?? [-0.002, 1.597, -0.050];
+  const pLArm = worldPosOf('LeftArm') ?? [0.136, 1.471, -0.076];
+  const pRArm = worldPosOf('RightArm') ?? [-0.143, 1.471, -0.076];
+  const pLFore = worldPosOf('LeftForeArm') ?? [0.305, 1.274, -0.077];
+  const pRFore = worldPosOf('RightForeArm') ?? [-0.311, 1.274, -0.077];
+  const pLKnee = worldPosOf('LeftLeg') ?? [0.096, 0.581, -0.037];
+  const pRKnee = worldPosOf('RightLeg') ?? [-0.103, 0.581, -0.037];
+
+  const cx = pHips[0];
+
+  // Compute exact posed thigh centers & outer radii directly from the static leg vertices so
+  // the mid-thigh skirt drapes flush over BOTH thighs with ZERO visual skin poking through!
+  const measureThighBand = (sideSign: 1 | -1, yLo: number, yHi: number) => {
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    let cnt = 0;
+    for (let i = 0; i < srcVertCount; i++) {
+      if (isArmVert[i]) continue;
+      const py = allPosedPos[i * 3 + 1];
+      if (py < yLo || py > yHi) continue;
+      const px = allPosedPos[i * 3];
+      if (sideSign > 0 ? px < 0.005 : px > -0.005) continue;
+      const pz = allPosedPos[i * 3 + 2];
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (pz < minZ) minZ = pz;
+      if (pz > maxZ) maxZ = pz;
+      cnt++;
+    }
+    if (cnt === 0) return { cx: sideSign * 0.09, cz: -0.036, r: 0.068 };
+    const mcx = 0.5 * (minX + maxX);
+    const mcz = 0.5 * (minZ + maxZ);
+    const rx = 0.5 * (maxX - minX);
+    const rz = 0.5 * (maxZ - minZ);
+    // Use the narrower lateral half-width so thigh capsules NEVER bulge sideways past the smooth hip-to-thigh curve,
+    // while staying flush enough along the mid/lower thigh so even hard sideways pulls never expose thigh skin!
+    return { cx: mcx, cz: mcz, r: Math.min(rx, rz) };
+  };
+  const lThighHi = measureThighBand(1, 0.78, 0.89);
+  const lThighLo = measureThighBand(1, 0.65, 0.78);
+  const rThighHi = measureThighBand(-1, 0.78, 0.89);
+  const rThighLo = measureThighBand(-1, 0.65, 0.78);
+
+  // ── Layer A: Flush static outer colliders (head, neck, clavicles, shoulders, arms, pelvic bridge, tapered thighs)
+  guardColliders.push(
+    { label: 'head', a: [pHead[0], pHead[1] + 0.005, pHead[2] + 0.005], b: [pHead[0], pHead[1] + 0.075, pHead[2] + 0.005], radius: 0.074 },
+    { label: 'neck', a: [pNeck[0], pNeck[1] - 0.050, pNeck[2]], b: [pHead[0], pHead[1], pHead[2]], radius: 0.048 },
+    // Wide upper chest & clavicle seal directly across the static zone above the deformable torso rim
+    { label: 'clavicle-bar', a: [cx - 0.102, pSpine2[1] + 0.088, -0.062], b: [cx + 0.102, pSpine2[1] + 0.088, -0.062], radius: 0.056 },
+    // Left & right trapezius / shoulder domes (support the shoulder straps cleanly!)
+    { label: 'shoulder-left', a: [cx + 0.028, pLArm[1] - 0.004, -0.078], b: [pLArm[0] - 0.008, pLArm[1] - 0.008, -0.078], radius: 0.047 },
+    { label: 'shoulder-right', a: [cx - 0.028, pRArm[1] - 0.004, -0.078], b: [pRArm[0] + 0.008, pRArm[1] - 0.008, -0.078], radius: 0.047 },
+    // Upper arms
+    { label: 'arm-left', a: [pLArm[0], pLArm[1], pLArm[2]], b: [pLFore[0], pLFore[1], pLFore[2]], radius: 0.042 },
+    { label: 'arm-right', a: [pRArm[0], pRArm[1], pRArm[2]], b: [pRFore[0], pRFore[1], pRFore[2]], radius: 0.042 },
+    // Pelvic bridge sealing the crotch gap below the deformable torso seam
+    { label: 'pelvic-bridge', a: [cx - 0.066, pHips[1] - 0.086, -0.044], b: [cx + 0.066, pHips[1] - 0.086, -0.044], radius: 0.056 },
+    // Sleek tapered left & right thigh capsules nested inside the natural hip-to-thigh curve (zero saddlebag bulge & zero skin poke!)
+    {
+      label: 'thigh-upper-left',
+      a: [lThighHi.cx, 0.885, lThighHi.cz],
+      b: [lThighLo.cx, 0.760, lThighLo.cz],
+      radius: lThighHi.r - 0.001,
+    },
+    {
+      label: 'thigh-lower-left',
+      a: [lThighLo.cx, 0.760, lThighLo.cz],
+      b: [pLKnee[0], pLKnee[1], pLKnee[2]],
+      radius: lThighLo.r + 0.001,
+    },
+    {
+      label: 'thigh-upper-right',
+      a: [rThighHi.cx, 0.885, rThighHi.cz],
+      b: [rThighLo.cx, 0.760, rThighLo.cz],
+      radius: rThighHi.r - 0.001,
+    },
+    {
+      label: 'thigh-lower-right',
+      a: [rThighLo.cx, 0.760, rThighLo.cz],
+      b: [pRKnee[0], pRKnee[1], pRKnee[2]],
+      radius: rThighLo.r + 0.001,
+    },
+  );
+
+  // ── Layer B: Tight anatomical inner skeletal core inside deformable torso cavity (~2.2–3.0 cm beneath skin!)
+  // Wide overlapping twin lumbar pillars seal the full waist width (zero sideways bypass corridor!).
+  guardColliders.push(
+    // Inner iliac pelvis core
+    { label: 'core-pelvis', a: [cx - 0.070, pHips[1] - 0.014, -0.048], b: [cx + 0.070, pHips[1] - 0.014, -0.048], radius: 0.066 },
+    // Twin overlapping inner lumbar/waist pillars (sum of radii 0.114 m > 0.074 m separation -> continuous anterior wall!)
+    { label: 'core-lumbar-l', a: [cx + 0.037, pHips[1] + 0.028, -0.025], b: [cx + 0.041, pSpine1[1] + 0.072, -0.037], radius: 0.057 },
+    { label: 'core-lumbar-r', a: [cx - 0.037, pHips[1] + 0.028, -0.025], b: [cx - 0.041, pSpine1[1] + 0.072, -0.037], radius: 0.057 },
+    // Inner ribcage / sternum core (overlaps clavicle-bar seamlessly)
+    { label: 'core-ribcage', a: [cx - 0.048, pSpine2[1] - 0.020, -0.048], b: [cx + 0.048, pSpine2[1] - 0.020, -0.048], radius: 0.062 },
+  );
+
+  function signedDistanceToColliders(x: number, y: number, z: number): number {
+    let minD = Infinity;
+    for (let i = 0; i < guardColliders.length; i++) {
+      const d = capsuleSignedDistance(x, y, z, guardColliders[i]).dist;
+      if (d < minD) minD = d;
+    }
+    return minD;
   }
-  if (pRThigh && pRKnee) {
-    guardColliders.push({
-      a: [pRThigh[0], pRThigh[1] - 0.04, pRThigh[2]],
-      b: [
-        pRThigh[0] * 0.5 + pRKnee[0] * 0.5,
-        pRThigh[1] * 0.5 + pRKnee[1] * 0.5,
-        pRThigh[2] * 0.5 + pRKnee[2] * 0.5,
-      ],
-      radius: 0.072,
-    });
-  }
-  if (pNeck && pHead) {
-    guardColliders.push({
-      a: [pNeck[0], pNeck[1] - 0.02, pNeck[2]],
-      b: [pHead[0], pHead[1], pHead[2]],
-      radius: 0.056,
-    });
+
+  function clampOutsideCore(pt: THREE.Vector3, extraMargin = 0.024): void {
+    // Project grab spring targets smoothly outside all anatomical core/limb capsules so dragging
+    // across the torso wraps the fabric around the body instead of driving targets through the spine.
+    for (let pass = 0; pass < 3; pass++) {
+      let moved = false;
+      for (let i = 0; i < guardColliders.length; i++) {
+        const res = capsuleSignedDistance(pt.x, pt.y, pt.z, guardColliders[i]);
+        if (res.dist < extraMargin) {
+          const push = extraMargin - res.dist;
+          pt.x += res.nx * push;
+          pt.y += res.ny * push;
+          pt.z += res.nz * push;
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
   }
 
   // Zero-alloc per-frame breathing evaluation
@@ -532,22 +673,22 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     outTargets: Float32Array,
     outBoundaryTargets: Float32Array,
   ): void {
-    // Gentle organic breathing (~0.25 Hz, ~2.5 mm ribcage lift) — keeps torso alive & calm to grab
+    // Subtle organic breathing (~0.25 Hz, ~2.2 mm ribcage lift)
     const phase = breathEnabled ? 0.5 - 0.5 * Math.cos(timeSec * Math.PI * 2 * 0.25) : 0;
     if (spine1) {
-      breathQ.setFromAxisAngle(breathAxis, -0.014 * phase);
+      breathQ.setFromAxisAngle(breathAxis, -0.012 * phase);
       spine1.quaternion.copy(spine1BaseQ).multiply(breathQ);
     }
     if (spine2) {
-      breathQ.setFromAxisAngle(breathAxis, -0.018 * phase);
+      breathQ.setFromAxisAngle(breathAxis, -0.015 * phase);
       spine2.quaternion.copy(spine2BaseQ).multiply(breathQ);
     }
     if (leftArm) {
-      breathQ.setFromAxisAngle(breathAxis, 0.010 * phase);
+      breathQ.setFromAxisAngle(breathAxis, 0.008 * phase);
       leftArm.quaternion.copy(leftArmBaseQ).multiply(breathQ);
     }
     if (rightArm) {
-      breathQ.setFromAxisAngle(breathAxis, 0.010 * phase);
+      breathQ.setFromAxisAngle(breathAxis, 0.008 * phase);
       rightArm.quaternion.copy(rightArmBaseQ).multiply(breathQ);
     }
 
@@ -583,12 +724,16 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     skinnedMesh: skinned,
     initialPositions,
     triangles,
+    fullBodyPositions,
+    fullBodyTriangles,
     boundaryVertices,
     vertexStiffnessScale,
     torsoMesh,
     indentMapUniform: uIndentMap,
     guardColliders,
     evaluatePose,
+    clampOutsideCore,
+    signedDistanceToColliders,
     currentTargets,
     dispose() {
       torsoMesh.removeFromParent();
