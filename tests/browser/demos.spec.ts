@@ -923,8 +923,11 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       nanEvents: number;
       torsoVertCount: number;
       garmentVertCount: number;
+      garmentPinnedCount: number;
+      garmentAttachmentCount: number;
       style: 'dress' | 'corset';
       grabbing: boolean;
+      setCameraView: (pos: [number, number, number], target: [number, number, number]) => void;
       bindingModes: () => string[];
       setDeformable: (on: boolean) => void;
       setView: (v: 'studio' | 'sheer' | 'indent') => void;
@@ -938,15 +941,19 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         delta: [number, number, number],
         substeps?: number,
         bypassTargetClamp?: boolean,
+        startX?: number,
+        frontOnly?: boolean,
       ) => Promise<{
-        pen: { minClearanceMm: number; penetratedClothVerts: number; minColliderClearanceMm: number; maxBoundaryGapMm: number };
+        pen: { minClearanceMm: number; penetratedClothVerts: number; minColliderClearanceMm: number; maxBoundaryGapMm: number; maxStrapGapMm: number; intersectingTriPairs: number };
         metrics: { maxDeviationM: number; meanDeviationM: number; indentedVertexCount: number };
         diag: { nanDetected: boolean; vtOverflow: number; eeOverflow: number };
+        grabbedVertex: number;
+        grabbedVertexMoveMm: number;
       } | null>;
       getGarmentScreenPoint: () => { x: number; y: number } | null;
       stepFixed: (n: number) => Promise<void>;
       readMetrics: () => Promise<{ maxDeviationM: number; meanDeviationM: number; indentedVertexCount: number }>;
-      checkPenetration: () => Promise<{ minClearanceMm: number; penetratedClothVerts: number; minColliderClearanceMm: number; maxBoundaryGapMm: number }>;
+      checkPenetration: () => Promise<{ minClearanceMm: number; penetratedClothVerts: number; minColliderClearanceMm: number; maxBoundaryGapMm: number; maxStrapGapMm: number; intersectingTriPairs: number }>;
       diagnostics: () => Promise<{ nanDetected: boolean; vtOverflow: number; eeOverflow: number }>;
       reset: () => void;
       renderNow: () => void;
@@ -962,6 +969,8 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
         bindingModes: c.bindingModes(),
         torsoVertCount: c.torsoVertCount,
         garmentVertCount: c.garmentVertCount,
+        garmentPinnedCount: c.garmentPinnedCount,
+        garmentAttachmentCount: c.garmentAttachmentCount,
         metrics: await c.readMetrics(),
         pen: await c.checkPenetration(),
         diag: await c.diagnostics(),
@@ -972,6 +981,19 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
     if (captureDir) {
       await page.waitForTimeout(100);
       await page.screenshot({ path: `${captureDir}/contour-studio.png` });
+      // Side close-up of unpinned shoulder strap resting directly on deformable shoulder!
+      await page.evaluate(() => {
+        const c = (window as unknown as { __contour: ContourHook }).__contour;
+        c.setCameraView([-0.68, 1.48, 0.28], [-0.03, 1.44, -0.04]);
+      });
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: `${captureDir}/contour-shoulder-side.png` });
+      // Restore front editorial 3/4 view before pointer drag!
+      await page.evaluate(() => {
+        const c = (window as unknown as { __contour: ContourHook }).__contour;
+        c.setCameraView([0.46, 1.18, 2.34], [0.11, 1.08, 0.0]);
+      });
+      await page.waitForTimeout(80);
     }
 
     // 2. Real interactive mouse pointer grab & drag on the fitted garment -> visibly deforms body mesh!
@@ -1060,10 +1082,50 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
       await page.screenshot({ path: `${captureDir}/contour-corset.png` });
     }
 
-    // 3. Adversarial anti-pull-through test: yank the upper chest/waist cloth straight INTO and UPWARD through the figure!
+    // 3. Hard sideways hip/thigh stretch (exact reproduction of thigh poke-through scenario)
+    //    AND direct free shoulder-strap grab (proving 100% freely simulated straps!)
+    const thighStretchRes = await page.evaluate(async () => {
+      const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.releaseGrab();
+      c.setRegularization('membrane');
+      c.setGarment('dress');
+      c.setView('studio');
+      await c.stepFixed(60);
+      const res = await c.pullAtWorldDelta(1.08, [0.24, 0.02, 0.06], 120, false, 0.08, true);
+      c.renderNow();
+      return res;
+    });
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/contour-stretch-thigh.png` });
+    }
+
+    const strapPullRes = await page.evaluate(async () => {
+      const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.releaseGrab();
+      c.setGarment('dress');
+      c.setView('studio');
+      await c.stepFixed(60);
+      const pulled = await c.pullAtWorldDelta(1.50, [0.05, 0.03, 0.05], 80, false, 0.078, false);
+      c.setCameraView([-0.68, 1.48, 0.28], [-0.03, 1.44, -0.04]);
+      c.renderNow();
+      return pulled;
+    });
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/contour-strap-pull.png` });
+    }
+    const strapAfterRelease = await page.evaluate(async () => {
+      const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.releaseGrab();
+      c.setCameraView([0.46, 1.18, 2.34], [0.11, 1.08, 0.0]);
+      await c.stepFixed(90);
+      return await c.checkPenetration();
+    });
+
+    // 4. Adversarial anti-pull-through test: yank the upper chest/waist cloth straight INTO and UPWARD through the figure!
     // Must NEVER push cloth through the body, pull out a body-mesh spike, or overflow VT/EE pair buffers.
     const advRes = await page.evaluate(async () => {
       const c = (window as unknown as { __contour: ContourHook }).__contour;
+      c.setRegularization('membrane');
       c.setGarment('dress');
       c.setView('studio');
       await c.stepFixed(40);
@@ -1094,10 +1156,20 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
     await page.goto('about:blank');
 
     console.log('[CONTOUR METRICS]', {
+      garmentPinnedCount: restRes.garmentPinnedCount,
+      garmentAttachmentCount: restRes.garmentAttachmentCount,
       restMaxMm: +(restRes.metrics.maxDeviationM * 1000).toFixed(1),
+      restPen: restRes.pen,
       grabMaxMm: +(grabRes.metrics.maxDeviationM * 1000).toFixed(1),
+      grabPen: grabRes.pen,
+      thighStretchMaxMm: +(thighStretchRes!.metrics.maxDeviationM * 1000).toFixed(1),
+      thighStretchPen: thighStretchRes!.pen,
+      strapMoveMm: +strapPullRes!.grabbedVertexMoveMm.toFixed(1),
+      strapPen: strapPullRes!.pen,
+      strapAfterRelease,
       rigidMaxMm: +(afterRes.rigidMetrics.maxDeviationM * 1000).toFixed(1),
       corsetMaxMm: +(afterRes.corsetMetrics.maxDeviationM * 1000).toFixed(1),
+      corsetPen: afterRes.corsetPen,
       advInwardMaxMm: +(advRes.inwardRaw!.metrics.maxDeviationM * 1000).toFixed(1),
       advInwardPen: advRes.inwardRaw!.pen,
       advUpwardMaxMm: +(advUpRes.upward!.metrics.maxDeviationM * 1000).toFixed(1),
@@ -1109,8 +1181,23 @@ test.describe('nedo-web-sim standalone demos smoke tests', () => {
     expect(afterRes.gpuErrors, 'WebGPU uncapturederror on contour').toEqual([]);
     expect(afterRes.nanEvents).toBe(0);
     expect(restRes.bindingModes).toEqual(['webgpu-direct', 'webgpu-direct']);
-    expect(restRes.torsoVertCount).toBeGreaterThan(2000);
-    expect(restRes.garmentVertCount).toBeGreaterThan(1100);
+    expect(restRes.torsoVertCount).toBeGreaterThan(3500);
+    expect(restRes.garmentVertCount).toBeGreaterThan(950);
+    // Entire dress including shoulder straps must be 100% freely simulated (zero pinned vertices, zero attachments!)
+    expect(restRes.garmentPinnedCount, 'dress has zero pinned vertices').toBe(0);
+    expect(restRes.garmentAttachmentCount, 'dress has zero fixed surface attachments').toBe(0);
+    // Zero body-vs-cloth triangle intersections across thighs, waist, bust, AND shoulders!
+    expect(restRes.pen.intersectingTriPairs, 'zero rest body/cloth intersections').toBe(0);
+    expect(grabRes.pen.intersectingTriPairs, 'zero stretched-pull body/cloth intersections').toBe(0);
+    expect(thighStretchRes!.pen.intersectingTriPairs, 'zero sideways thigh-stretch body/cloth intersections').toBe(0);
+    expect(thighStretchRes!.pen.penetratedClothVerts, 'zero sideways thigh-stretch penetrated verts').toBe(0);
+    expect(thighStretchRes!.metrics.maxDeviationM, 'sideways thigh stretch visibly deforms body (> 20 mm)').toBeGreaterThan(0.020);
+    expect(strapPullRes!.grabbedVertexMoveMm, 'unpinned shoulder strap moves freely when grabbed (> 20 mm)').toBeGreaterThan(20);
+    expect(strapPullRes!.pen.intersectingTriPairs, 'zero strap-pull body/cloth intersections').toBe(0);
+    expect(strapAfterRelease.intersectingTriPairs, 'zero post-release strap intersections').toBe(0);
+    expect(afterRes.corsetPen.intersectingTriPairs, 'zero corset body/cloth intersections').toBe(0);
+    expect(advRes.inwardRaw!.pen.intersectingTriPairs, 'zero inward-thrust body/cloth intersections').toBe(0);
+    expect(advUpRes.upward!.pen.intersectingTriPairs, 'zero upward-pull body/cloth intersections').toBe(0);
     expect(restRes.diag.nanDetected).toBe(false);
     expect(restRes.diag.vtOverflow).toBe(0);
     expect(restRes.diag.eeOverflow).toBe(0);

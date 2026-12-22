@@ -1419,7 +1419,7 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       return { rows };
     });
 
-    // 2. Full Rendered Contour Showcase (fitted bodice on deformable sculpted figure)
+    // 2. Full Rendered Contour Showcase (fitted mid-thigh dress on deformable sculpted figure)
     await page.goto('/examples/contour/');
     await page.waitForFunction(() => Boolean((window as unknown as { __contour?: { ready?: boolean } }).__contour?.ready), null, {
       timeout: 60_000,
@@ -1461,7 +1461,7 @@ test.describe('nedo-web-sim Apple Silicon WebGPU benchmarks', () => {
       const diag = await c.diagnostics();
 
       return {
-        showcase: 'Contour (fitted bodice on deformable figure)',
+        showcase: 'Contour (fitted mid-thigh dress on deformable figure)',
         verts: c.torsoVertCount + c.garmentVertCount,
         renderedAvgFps: Number((1000 / (sum / dts.length)).toFixed(1)),
         renderedP50Ms: Number(dts[Math.floor(dts.length * 0.5)].toFixed(2)),

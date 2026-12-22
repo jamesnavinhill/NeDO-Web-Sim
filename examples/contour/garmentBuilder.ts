@@ -1,21 +1,22 @@
 /**
- * Exact ray-fitted mid-thigh tailored sheath dress with integrated manifold shoulder straps
- * built directly onto the live posed GLB figure (`fullBodyPositions / fullBodyTriangles`).
+ * Exact ray-fitted, 100% FREELY SIMULATED mid-thigh tailored sheath dress with integrated
+ * unpinned manifold shoulder straps built directly onto the live deformable GLB figure.
  *
- * Supports two sculptural silhouettes (both with full mid-thigh coverage and over-the-shoulder straps!):
+ * Supports two sculptural silhouettes (both with full mid-thigh coverage and 100% simulated straps!):
  *  - `'dress'` (default): Tailored Prussian slate-indigo structured crepe sheath dress spanning
  *    mid-thighs -> hips -> sculpted waist -> modest bust neckline -> continuous woven shoulder straps.
  *  - `'corset'`: High-compression smoked terracotta couture twill dress with stronger waist cinch
  *    for concentrated midriff indentation studies.
  *
- * Geometry guarantees:
- *  - Single 2-manifold ClothBody mesh (straps stitch directly into front & back neckline vertices).
- *  - Convex-hull radial envelope across the thigh split (y < 0.94 m) so the skirt drapes cleanly
- *    over BOTH thighs with zero crotch-crease pinch and zero thigh penetration.
- *  - Every vertex (bodice, skirt, AND shoulder straps) starts strictly >= 6.8 mm outside BOTH the
- *    posed GLB surface AND all static/core analytic colliders.
- *  - Shoulder crest vertices are pinned (`pinnedVertices`) so the dress genuinely hangs from the
- *    shoulders and never slides off when grabbed and tugged hard.
+ * Geometry & physics guarantees:
+ *  - Single 2-manifold ClothBody mesh with ZERO pinned vertices (`pinnedVertices = []`) and
+ *    ZERO artificial attachments (`attachments = []`) — the entire garment including BOTH shoulder
+ *    straps drapes, settles, slides with friction, and indents the real deformable shoulder/torso/thigh
+ *    `AnimatedBody` mesh purely through 3D cloth ↔ body physics + separating-plane DAT!
+ *  - Convex-hull radial envelope across the thigh split (y < 0.95 m) so the skirt drapes smoothly
+ *    over both deformable thighs with zero crotch pinch and zero thigh penetration.
+ *  - Every vertex (bodice, skirt, AND shoulder straps) starts smoothly contour-fitted at >= 7.2 mm
+ *    outside the real deformable body surface (> 6.0 mm body contact radius) with zero kinks or floating gaps.
  */
 import * as THREE from 'three/webgpu';
 import type { FittingFigure } from './figureMesh.ts';
@@ -39,16 +40,18 @@ export interface FittedGarmentData {
   readonly initialPositions: Float32Array;
   /** Single manifold cloth triangle indices [T * 3] (bodice + mid-thigh skirt + both shoulder straps). */
   readonly triangles: Uint32Array;
-  /** Shoulder-crest fixture vertices pinned cleanly over the trapezius/collarbone crests. */
+  /** Empty pinned array (100% freely simulated garment including both shoulder straps). */
   readonly pinnedVertices: Uint32Array;
-  /** Fast lookup set of pinned vertex indices (excluded from pointer grabs). */
+  /** Fast lookup set of pinned vertex indices (empty for 100% freely simulated dress). */
   readonly pinnedSet: ReadonlySet<number>;
-  /** Light upper-bust stays keeping the neckline seated cleanly against the sternum & upper back. */
+  /** Empty surface attachment list (straps & bodice rest purely via 3D cloth ↔ body contact + DAT). */
   readonly attachments: readonly GarmentAttachmentSpec[];
   /** Vertex adjacency for smooth handful-patch pointer grabbing. */
   readonly neighbors: readonly (readonly number[])[];
   /** Representative front-right waist vertex index for the automated pull demo & Playwright grab test. */
   readonly demoGrabVertex: number;
+  /** First vertex index of the shoulder-strap arch vertices (for strap-fit diagnostics). */
+  readonly strapStartVertex: number;
   /** Render mesh bound directly to the `ClothBody`. */
   readonly mesh: THREE.Mesh;
   setSheer(enabled: boolean): void;
@@ -81,70 +84,6 @@ function rayTriangleHit(
   if (v < -1e-4 || u + v > 1 + 2e-4) return -1;
   const t = (e2x * qx + e2y * qy + e2z * qz) * invDet;
   return t > 0 ? t : -1;
-}
-
-function closestPointOnTriangleBary(
-  px: number, py: number, pz: number,
-  ax: number, ay: number, az: number,
-  bx: number, by: number, bz: number,
-  cx: number, cy: number, cz: number,
-): { distSq: number; u: number; v: number; w: number } {
-  const abx = bx - ax, aby = by - ay, abz = bz - az;
-  const acx = cx - ax, acy = cy - ay, acz = cz - az;
-  const apx = px - ax, apy = py - ay, apz = pz - az;
-
-  const d1 = abx * apx + aby * apy + abz * apz;
-  const d2 = acx * apx + acy * apy + acz * apz;
-  if (d1 <= 0 && d2 <= 0) {
-    const dx = px - ax, dy = py - ay, dz = pz - az;
-    return { distSq: dx * dx + dy * dy + dz * dz, u: 1, v: 0, w: 0 };
-  }
-
-  const bpx = px - bx, bpy = py - by, bpz = pz - bz;
-  const d3 = abx * bpx + aby * bpy + abz * bpz;
-  const d4 = acx * bpx + acy * bpy + acz * bpz;
-  if (d3 >= 0 && d4 <= d3) {
-    const dx = px - bx, dy = py - by, dz = pz - bz;
-    return { distSq: dx * dx + dy * dy + dz * dz, u: 0, v: 1, w: 0 };
-  }
-
-  const vc = d1 * d4 - d3 * d2;
-  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
-    const v = d1 / (d1 - d3);
-    const dx = px - (ax + v * abx), dy = py - (ay + v * aby), dz = pz - (az + v * abz);
-    return { distSq: dx * dx + dy * dy + dz * dz, u: 1 - v, v, w: 0 };
-  }
-
-  const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
-  const d5 = abx * cpx + aby * cpy + abz * cpz;
-  const d6 = acx * cpx + acy * cpy + acz * cpz;
-  if (d6 >= 0 && d5 <= d6) {
-    const dx = px - cx, dy = py - cy, dz = pz - cz;
-    return { distSq: dx * dx + dy * dy + dz * dz, u: 0, v: 0, w: 1 };
-  }
-
-  const vb = d5 * d2 - d1 * d6;
-  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-    const w = d2 / (d2 - d6);
-    const dx = px - (ax + w * acx), dy = py - (ay + w * acy), dz = pz - (az + w * acz);
-    return { distSq: dx * dx + dy * dy + dz * dz, u: 1 - w, v: 0, w };
-  }
-
-  const va = d3 * d6 - d5 * d4;
-  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
-    const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
-    const dx = px - (bx + w * (cx - bx)), dy = py - (by + w * (cy - by)), dz = pz - (bz + w * (cz - bz));
-    return { distSq: dx * dx + dy * dy + dz * dz, u: 0, v: 1 - w, w };
-  }
-
-  const denom = 1 / (va + vb + vc);
-  const v = vb * denom;
-  const w = vc * denom;
-  const u = 1 - v - w;
-  const dx = px - (ax + abx * v + acx * w);
-  const dy = py - (ay + aby * v + acy * w);
-  const dz = pz - (az + abz * v + acz * w);
-  return { distSq: dx * dx + dy * dy + dz * dz, u, v, w };
 }
 
 /** 2D convex hull envelope in XZ so a skirt row smoothly bridges across both thighs without pinching into the crotch gap. */
@@ -289,34 +228,45 @@ export function buildFittedGarment(
   const tTris = figure.triangles;
   const tTriCount = tTris.length / 3;
 
-  // Full mid-thigh fitted sheath dress dimensions in world space:
-  //   yLo = 0.735 m (clean mid-thigh hem, ~18 cm below the crotch split at 0.916 m!)
-  //   yHi = 1.404 m (high modest architectural square neckline, with seamless straps to shoulders at 1.522 m!)
+  // Full mid-thigh fitted sheath dress dimensions in world space (100% covered by deformable AnimatedBody!):
+  //   yLo = 0.735 m (clean mid-thigh hem, ~5.5 cm above lower deformable thigh boundary at 0.68 m!)
+  //   yHi = 1.404 m (high modest architectural square neckline, with 100% free simulated straps over shoulders!)
   const isDress = style === 'dress';
   const Y_LO = 0.735;
   const Y_HI = 1.404;
-  const N_RING = 48;
-  const N_ROWS = 24;
-  const CLEARANCE = 0.0068; // 6.8 mm penetration-free initial clearance (> 4.5 mm body contact radius)
+  const N_RING = 44;
+  const N_ROWS = 22;
+  const CLEARANCE = 0.0074; // 7.4 mm penetration-free initial clearance (> 6.0 mm body contact radius)
   const MAX_CINCH = isDress ? 0.87 : 0.80; // 13% structured sheath cinch / 20% high-compression waist corset dress
 
-  // Precompute full-body triangle bounds for fast horizontal & vertical raycasts
+  // Precompute deformable body triangle bounds (covers thighs, torso, bust, chest, back, AND both shoulders!)
+  const dTriMinX = new Float32Array(tTriCount);
+  const dTriMaxX = new Float32Array(tTriCount);
+  const dTriMinY = new Float32Array(tTriCount);
+  const dTriMaxY = new Float32Array(tTriCount);
+  const dTriMinZ = new Float32Array(tTriCount);
+  const dTriMaxZ = new Float32Array(tTriCount);
+  for (let t = 0; t < tTriCount; t++) {
+    const a = tTris[t * 3] * 3;
+    const b = tTris[t * 3 + 1] * 3;
+    const c = tTris[t * 3 + 2] * 3;
+    dTriMinX[t] = Math.min(tPos[a], tPos[b], tPos[c]);
+    dTriMaxX[t] = Math.max(tPos[a], tPos[b], tPos[c]);
+    dTriMinY[t] = Math.min(tPos[a + 1], tPos[b + 1], tPos[c + 1]);
+    dTriMaxY[t] = Math.max(tPos[a + 1], tPos[b + 1], tPos[c + 1]);
+    dTriMinZ[t] = Math.min(tPos[a + 2], tPos[b + 2], tPos[c + 2]);
+    dTriMaxZ[t] = Math.max(tPos[a + 2], tPos[b + 2], tPos[c + 2]);
+  }
+
+  // Also precompute full-body triangle bounds for fast horizontal raycasts
   const triMinY = new Float32Array(fTriCount);
   const triMaxY = new Float32Array(fTriCount);
-  const triMinX = new Float32Array(fTriCount);
-  const triMaxX = new Float32Array(fTriCount);
-  const triMinZ = new Float32Array(fTriCount);
-  const triMaxZ = new Float32Array(fTriCount);
   for (let t = 0; t < fTriCount; t++) {
     const a = fTris[t * 3] * 3;
     const b = fTris[t * 3 + 1] * 3;
     const c = fTris[t * 3 + 2] * 3;
-    triMinX[t] = Math.min(fPos[a], fPos[b], fPos[c]);
-    triMaxX[t] = Math.max(fPos[a], fPos[b], fPos[c]);
     triMinY[t] = Math.min(fPos[a + 1], fPos[b + 1], fPos[c + 1]);
     triMaxY[t] = Math.max(fPos[a + 1], fPos[b + 1], fPos[c + 1]);
-    triMinZ[t] = Math.min(fPos[a + 2], fPos[b + 2], fPos[c + 2]);
-    triMaxZ[t] = Math.max(fPos[a + 2], fPos[b + 2], fPos[c + 2]);
   }
 
   const centerAtY = (y: number): [number, number] => {
@@ -327,7 +277,7 @@ export function buildFittedGarment(
       if (Math.abs(py - y) <= 0.022) {
         const px = fPos[i * 3];
         const pz = fPos[i * 3 + 2];
-        if (Math.abs(px) > 0.24) continue; // ignore stray arm vertices if any
+        if (Math.abs(px) > 0.24) continue;
         if (px < minX) minX = px;
         if (px > maxX) maxX = px;
         if (pz < minZ) minZ = pz;
@@ -356,24 +306,22 @@ export function buildFittedGarment(
     return maxR;
   };
 
-  /** Raycast along an arbitrary ray against the shoulder/upper-chest mesh ONLY (strictly below neck/head!). */
+  /** Exact raycast directly against the deformable AnimatedBody shoulder/chest/back triangles (zero head/neck hits!). */
   const sampleShoulderRay = (ox: number, oy: number, oz: number, dx: number, dy: number, dz: number): number => {
     let maxT = -1;
-    for (let t = 0; t < fTriCount; t++) {
-      // Strictly exclude head & upper neck triangles (y >= 1.545) so upward rays NEVER hit the head!
-      if (triMaxY[t] < 1.24 || triMinY[t] > 1.538) continue;
-      // Exclude triangles right on the neck centerline (|x| < 0.050)
-      if (triMaxX[t] < 0.050 && triMinX[t] > -0.050) continue;
-      const i0 = fTris[t * 3] * 3;
-      const i1 = fTris[t * 3 + 1] * 3;
-      const i2 = fTris[t * 3 + 2] * 3;
+    for (let t = 0; t < tTriCount; t++) {
+      if (dTriMaxY[t] < 1.32) continue;
+      if (dTriMaxX[t] < ox - 0.015 || dTriMinX[t] > ox + 0.015) continue;
+      const i0 = tTris[t * 3] * 3;
+      const i1 = tTris[t * 3 + 1] * 3;
+      const i2 = tTris[t * 3 + 2] * 3;
       const hit = rayTriangleHit(
         ox, oy, oz, dx, dy, dz,
-        fPos[i0], fPos[i0 + 1], fPos[i0 + 2],
-        fPos[i1], fPos[i1 + 1], fPos[i1 + 2],
-        fPos[i2], fPos[i2 + 1], fPos[i2 + 2],
+        tPos[i0], tPos[i0 + 1], tPos[i0 + 2],
+        tPos[i1], tPos[i1 + 1], tPos[i1 + 2],
+        tPos[i2], tPos[i2 + 1], tPos[i2 + 2],
       );
-      if (hit > maxT && hit < 0.148) maxT = hit;
+      if (hit > maxT && hit < 0.22) maxT = hit;
     }
     return maxT;
   };
@@ -478,22 +426,14 @@ export function buildFittedGarment(
       const initR = rad + CLEARANCE + hemFlare;
       const restR = rad * rowCinch + hemFlare;
 
-      const [ix, iy, iz] = pushOutsideColliders(cxRow + sx * initR, rowY[k], czRow + sz * initR, 0.0075);
+      const [ix, iy, iz] = pushOutsideColliders(cxRow + sx * initR, rowY[k], czRow + sz * initR, 0.0080);
       initPosList[idx * 3] = ix;
       initPosList[idx * 3 + 1] = iy;
       initPosList[idx * 3 + 2] = iz;
 
-      // Ensure rest skirt contour clears the sleek thigh capsules cleanly without pushing outward laterally
-      if (yBase < 0.925) {
-        const [rx, ry, rz] = pushOutsideColliders(cxRow + sx * restR, rowY[k], czRow + sz * restR, 0.0068);
-        restPosList[idx * 3] = rx;
-        restPosList[idx * 3 + 1] = ry;
-        restPosList[idx * 3 + 2] = rz;
-      } else {
-        restPosList[idx * 3] = cxRow + sx * restR;
-        restPosList[idx * 3 + 1] = rowY[k];
-        restPosList[idx * 3 + 2] = czRow + sz * restR;
-      }
+      restPosList[idx * 3] = cxRow + sx * restR;
+      restPosList[idx * 3 + 1] = rowY[k];
+      restPosList[idx * 3 + 2] = czRow + sz * restR;
 
       uvList[idx * 2] = k / N_RING;
       uvList[idx * 2 + 1] = fy;
@@ -517,11 +457,12 @@ export function buildFittedGarment(
     }
   }
 
-  // ── 2. Build integrated symmetric architectural shoulder straps stitched seamlessly into the top neckline ring! ──
+  // ── 2. Build 100% FREELY SIMULATED symmetric shoulder straps stitched seamlessly into the top neckline ring! ──
+  // ZERO pinned vertices and ZERO artificial attachments: the straps follow the exact smoothed 3D contour
+  // of the real deformable shoulder mesh (`figure.initialPositions`) and rest/slide/indent purely via physics!
   const topRowBase = (N_ROWS - 1) * N_RING;
-  const STRAP_COLS = 3; // 2 quads wide (~2.5 cm sleek tailored shoulder strap, symmetric on both sides!)
-  const STRAP_SEGS = 12; // 12 longitudinal segments from front bust -> collarbone -> trapezius crest -> upper back
-  const pinnedList: number[] = [];
+  const STRAP_COLS = 3; // 2 quads wide (~2.4 cm tailored woven strap)
+  const STRAP_SEGS = 12; // 12 smooth segments from front bust -> collarbone -> trapezius crest -> scapula back
 
   const findNeckSpan = (targetX: number, wantFront: boolean): number[] => {
     let bestK = 0;
@@ -538,76 +479,132 @@ export function buildFittedGarment(
         bestK = k;
       }
     }
-    // Strictly symmetric 3 consecutive ring vertices centered on bestK (eliminates left/right outer deltoid flap!)
     const span = [
       (bestK - 1 + N_RING) % N_RING,
       bestK,
       (bestK + 1) % N_RING,
     ].map((k) => topRowBase + k);
-    // Sort by |x| ascending so index 0 is ALWAYS inner (medial) and index 2 is ALWAYS outer (lateral)
     span.sort((a, b) => Math.abs(initPosList[a * 3]) - Math.abs(initPosList[b * 3]));
     return span;
   };
 
   for (const side of [1, -1] as const) {
-    // Center straps symmetrically at x = ±0.082 m (cleanly seated on the flat trapezius crest, medial of the deltoid drop!)
-    const frontSpan = findNeckSpan(side * 0.082, true);
-    const backSpan = findNeckSpan(side * 0.082, false);
+    // Center straps symmetrically in the natural collarbone hollow (x = ±0.078 m, medial of the deltoid drop!)
+    const frontSpan = findNeckSpan(side * 0.078, true);
+    const backSpan = findNeckSpan(side * 0.078, false);
 
-    // Shoulder arch anchor center for outward radial raycasting strictly over the collarbone/trapezius
-    const archCenterY = 1.410;
-    const archCenterZ = -0.080;
+    // Precompute exact smoothed radial arches per column j directly over the deformable shoulder triangles
+    const colArchX: number[][] = [];
+    const colArchY: number[][] = [];
+    const colArchZ: number[][] = [];
+    const colRestX: number[][] = [];
+    const colRestY: number[][] = [];
+    const colRestZ: number[][] = [];
 
-    // Build STRAP_SEGS + 1 rows: row 0 = frontSpan, row STRAP_SEGS = backSpan, rows 1..STRAP_SEGS-1 = new vertices
-    const strapRows: number[][] = [];
-    strapRows.push(frontSpan);
+    for (let j = 0; j < STRAP_COLS; j++) {
+      const fIdx = frontSpan[j];
+      const bIdx = backSpan[j];
+      const fx = initPosList[fIdx * 3], fy = initPosList[fIdx * 3 + 1], fz = initPosList[fIdx * 3 + 2];
+      const bx = initPosList[bIdx * 3], by = initPosList[bIdx * 3 + 1], bz = initPosList[bIdx * 3 + 2];
+      const frx = restPosList[fIdx * 3], fry = restPosList[fIdx * 3 + 1], frz = restPosList[fIdx * 3 + 2];
+      const brx = restPosList[bIdx * 3], bry = restPosList[bIdx * 3 + 1], brz = restPosList[bIdx * 3 + 2];
 
-    for (let s = 1; s < STRAP_SEGS; s++) {
-      const u = s / STRAP_SEGS; // 0 = front neckline -> 0.5 = shoulder crest -> 1 = back neckline
-      const rowVerts: number[] = [];
-      for (let j = 0; j < STRAP_COLS; j++) {
-        const fIdx = frontSpan[j];
-        const bIdx = backSpan[j];
-        const fx = initPosList[fIdx * 3], fy = initPosList[fIdx * 3 + 1], fz = initPosList[fIdx * 3 + 2];
-        const bx = initPosList[bIdx * 3], by = initPosList[bIdx * 3 + 1], bz = initPosList[bIdx * 3 + 2];
+      // Center radial pivot cleanly inside the upper chest/shoulder cross-section between front & back neckline
+      const pivY = Math.min(fy, by) - 0.025;
+      const pivZ = 0.5 * (fz + bz);
+      const fAng = Math.atan2(fy - pivY, fz - pivZ);
+      let bAng = Math.atan2(by - pivY, bz - pivZ);
+      if (bAng < fAng) bAng += TAU;
+      const rFront = Math.hypot(fy - pivY, fz - pivZ);
+      const rBack = Math.hypot(by - pivY, bz - pivZ);
 
-        // Gentle symmetric contour over the trapezius crest (strictly medial of the outer shoulder edge)
-        const shoulderOut = Math.sin(Math.PI * u) * 0.004 * side;
-        const baseX = fx * (1 - u) + bx * u + shoulderOut;
-        // Compute ray direction in YZ plane arching over the top of the shoulder (+Z -> +Y -> -Z)
-        const fAng = Math.atan2(fy - archCenterY, fz - archCenterZ);
-        let bAng = Math.atan2(by - archCenterY, bz - archCenterZ);
-        if (bAng < fAng) bAng += TAU;
+      const rawR = new Float32Array(STRAP_SEGS + 1);
+      const angs = new Float32Array(STRAP_SEGS + 1);
+      const xs = new Float32Array(STRAP_SEGS + 1);
+      rawR[0] = rFront;
+      rawR[STRAP_SEGS] = rBack;
+      angs[0] = fAng;
+      angs[STRAP_SEGS] = bAng;
+      xs[0] = fx;
+      xs[STRAP_SEGS] = bx;
+
+      for (let s = 1; s < STRAP_SEGS; s++) {
+        const u = s / STRAP_SEGS;
         const ang = fAng + (bAng - fAng) * u;
+        angs[s] = ang;
+        // Slight inward hug toward neck base over the crest so free unpinned straps stay seated cleanly
+        const crestTuck = -Math.sin(Math.PI * u) * 0.004 * side;
+        const baseX = fx * (1 - u) + bx * u + crestTuck;
+        xs[s] = baseX;
         const dy = Math.sin(ang);
         const dz = Math.cos(ang);
 
-        // Raycast strictly against shoulder/clavicle triangles (head & neck excluded!)
-        let rHit = sampleShoulderRay(baseX, archCenterY, archCenterZ, 0, dy, dz);
-        const rL = sampleShoulderRay(baseX - 0.004, archCenterY, archCenterZ, 0, dy, dz);
-        const rR = sampleShoulderRay(baseX + 0.004, archCenterY, archCenterZ, 0, dy, dz);
-        rHit = Math.max(rHit, rL, rR);
-        if (rHit < 0.055) {
-          rHit = 0.114;
+        const r0 = sampleShoulderRay(baseX, pivY, pivZ, 0, dy, dz);
+        const rL = sampleShoulderRay(baseX - 0.004, pivY, pivZ, 0, dy, dz);
+        const rR = sampleShoulderRay(baseX + 0.004, pivY, pivZ, 0, dy, dz);
+        const hit = Math.max(r0, rL, rR);
+        const fallback = rFront * (1 - u) + rBack * u;
+        rawR[s] = hit > 0.04 ? hit + CLEARANCE : fallback;
+      }
+
+      // Conservative upward-preserving smoothing along the strap arch (eliminates kinks & back flaps while never entering body!)
+      const smR = rawR.slice();
+      for (let pass = 0; pass < 3; pass++) {
+        const prev = smR.slice();
+        for (let s = 1; s < STRAP_SEGS; s++) {
+          const avg = 0.25 * prev[s - 1] + 0.5 * prev[s] + 0.25 * prev[s + 1];
+          smR[s] = Math.max(rawR[s], avg);
         }
-        rHit = Math.min(rHit, 0.122);
+      }
 
-        const rInit = rHit + CLEARANCE;
-        const pxRaw = baseX;
-        const pyRaw = Math.min(1.534, archCenterY + dy * rInit);
-        const pzRaw = archCenterZ + dz * rInit;
-        const [px, py, pz] = pushOutsideColliders(pxRaw, pyRaw, pzRaw, 0.0072);
+      const ax: number[] = [];
+      const ay: number[] = [];
+      const az: number[] = [];
+      const rxArr: number[] = [];
+      const ryArr: number[] = [];
+      const rzArr: number[] = [];
+      for (let s = 1; s < STRAP_SEGS; s++) {
+        const u = s / STRAP_SEGS;
+        const dy = Math.sin(angs[s]);
+        const dz = Math.cos(angs[s]);
+        const px = xs[s];
+        const py = pivY + dy * smR[s];
+        const pz = pivZ + dz * smR[s];
+        const [cxP, cyP, czP] = pushOutsideColliders(px, py, pz, 0.0080);
+        ax.push(cxP);
+        ay.push(cyP);
+        az.push(czP);
 
+        // Snug tailored rest arch (~95.5% radial ease over the shoulder crest) so 100% unpinned straps
+        // hug smoothly flush onto the real deformable shoulders under gravity with ZERO floating gap!
+        const snug = 1.0 - 0.045 * Math.sin(Math.PI * u);
+        const rRest = Math.max(0.04, (smR[s] - CLEARANCE * 0.55) * snug);
+        const rX = frx * (1 - u) + brx * u - Math.sin(Math.PI * u) * 0.004 * side;
+        const rPivY = Math.min(fry, bry) - 0.025;
+        const rPivZ = 0.5 * (frz + brz);
+        rxArr.push(rX);
+        ryArr.push(rPivY + dy * rRest);
+        rzArr.push(rPivZ + dz * rRest);
+      }
+      colArchX.push(ax);
+      colArchY.push(ay);
+      colArchZ.push(az);
+      colRestX.push(rxArr);
+      colRestY.push(ryArr);
+      colRestZ.push(rzArr);
+    }
+
+    const strapRows: number[][] = [];
+    strapRows.push(frontSpan);
+    for (let s = 1; s < STRAP_SEGS; s++) {
+      const u = s / STRAP_SEGS;
+      const rowVerts: number[] = [];
+      for (let j = 0; j < STRAP_COLS; j++) {
         const vid = initPosList.length / 3;
-        initPosList.push(px, py, pz);
-        restPosList.push(px, py - 0.0015 * Math.sin(Math.PI * u), pz);
+        initPosList.push(colArchX[j][s - 1], colArchY[j][s - 1], colArchZ[j][s - 1]);
+        restPosList.push(colRestX[j][s - 1], colRestY[j][s - 1], colRestZ[j][s - 1]);
         uvList.push(0.25 + (j / (STRAP_COLS - 1)) * 0.06, 1.0 + u * 0.42);
         rowVerts.push(vid);
-
-        // Pin the 5 crest rows directly over the top of each shoulder (s = 4..8) as the physical shoulder fixture!
-        if (s >= 4 && s <= 8) {
-          pinnedList.push(vid);
-        }
       }
       strapRows.push(rowVerts);
     }
@@ -622,8 +619,6 @@ export function buildFittedGarment(
         const b = r0[j + 1];
         const c = r1[j + 1];
         const d = r1[j];
-        // For left side (+X): medial->lateral (a->b) is +X, front->back (a->d) is -Z => cross(+X, -Z) = +Y (outward!).
-        // For right side (-X): medial->lateral (a->b) is -X, front->back (a->d) is -Z => cross(-X, -Z) = -Y (inward), so flip!
         if (side > 0) {
           tris.push(a, b, c, a, c, d);
         } else {
@@ -638,8 +633,9 @@ export function buildFittedGarment(
   const restPositions = Float32Array.from(restPosList);
   const uvs = Float32Array.from(uvList);
   const triangles = Uint32Array.from(tris);
-  const pinnedVertices = Uint32Array.from(pinnedList);
-  const pinnedSet = new Set<number>(pinnedList);
+  // 100% FREELY SIMULATED DRESS: ZERO pinned vertices and ZERO artificial attachments!
+  const pinnedVertices = new Uint32Array(0);
+  const pinnedSet = new Set<number>();
 
   // Build vertex adjacency for natural handful grabs across the entire dress (bodice + skirt + straps)
   const adjSets: Set<number>[] = Array.from({ length: totalVerts }, () => new Set<number>());
@@ -650,67 +646,7 @@ export function buildFittedGarment(
     adjSets[c].add(a); adjSets[a].add(c);
   }
   const neighbors = adjSets.map((s) => Array.from(s));
-
-  // Discreet upper-neckline stays (sternum, left/right bust neckline, upper back) keeping the modest
-  // bust line seated cleanly against the chest even during vigorous sideways waist/skirt pulls.
   const attachments: GarmentAttachmentSpec[] = [];
-  const stayCols = [0, 3, 6, 24, 42, 45];
-  for (const col of stayCols) {
-    const cIdx = topRowBase + col;
-    const px = initialPositions[cIdx * 3];
-    const py = initialPositions[cIdx * 3 + 1];
-    const pz = initialPositions[cIdx * 3 + 2];
-
-    let bestTri = 0;
-    let bestD2 = Infinity;
-    let bestBary: [number, number, number] = [1 / 3, 1 / 3, 1 / 3];
-    for (let t = 0; t < tTriCount; t++) {
-      const i0 = tTris[t * 3] * 3;
-      const i1 = tTris[t * 3 + 1] * 3;
-      const i2 = tTris[t * 3 + 2] * 3;
-      const res = closestPointOnTriangleBary(
-        px, py, pz,
-        tPos[i0], tPos[i0 + 1], tPos[i0 + 2],
-        tPos[i1], tPos[i1 + 1], tPos[i1 + 2],
-        tPos[i2], tPos[i2 + 1], tPos[i2 + 2],
-      );
-      if (res.distSq < bestD2) {
-        bestD2 = res.distSq;
-        bestTri = t;
-        bestBary = [res.u, res.v, res.w];
-      }
-    }
-    const i0 = tTris[bestTri * 3] * 3;
-    const i1 = tTris[bestTri * 3 + 1] * 3;
-    const i2 = tTris[bestTri * 3 + 2] * 3;
-    const sx = bestBary[0] * tPos[i0] + bestBary[1] * tPos[i1] + bestBary[2] * tPos[i2];
-    const sy = bestBary[0] * tPos[i0 + 1] + bestBary[1] * tPos[i1 + 1] + bestBary[2] * tPos[i2 + 1];
-    const sz = bestBary[0] * tPos[i0 + 2] + bestBary[1] * tPos[i1 + 2] + bestBary[2] * tPos[i2 + 2];
-    const ax = tPos[i0], ay = tPos[i0 + 1], az = tPos[i0 + 2];
-    const e1x = tPos[i1] - ax, e1y = tPos[i1 + 1] - ay, e1z = tPos[i1 + 2] - az;
-    const e2x = tPos[i2] - ax, e2y = tPos[i2 + 1] - ay, e2z = tPos[i2 + 2] - az;
-    const e1Len = Math.hypot(e1x, e1y, e1z) || 1;
-    const tx = e1x / e1Len, ty = e1y / e1Len, tz = e1z / e1Len;
-    let nx = e1y * e2z - e1z * e2y;
-    let ny = e1z * e2x - e1x * e2z;
-    let nz = e1x * e2y - e1y * e2x;
-    const nLen = Math.hypot(nx, ny, nz) || 1;
-    nx /= nLen; ny /= nLen; nz /= nLen;
-    const bx = ny * tz - nz * ty;
-    const by = nz * tx - nx * tz;
-    const bz = nx * ty - ny * tx;
-    const rx = px - sx, ry = py - sy, rz = pz - sz;
-    attachments.push({
-      clothVertexIndex: cIdx,
-      triangleIndex: bestTri,
-      barycentric: bestBary,
-      localOffset: [
-        rx * tx + ry * ty + rz * tz,
-        rx * bx + ry * by + rz * bz,
-        rx * nx + ry * ny + rz * nz,
-      ],
-    });
-  }
 
   // Representative front-right natural waist vertex (~y = 1.20 m, theta = +38 deg) for Pull Dress demo
   const waistRow = Math.round(((1.20 - Y_LO) / (Y_HI - Y_LO)) * (N_ROWS - 1));
@@ -749,6 +685,7 @@ export function buildFittedGarment(
     attachments,
     neighbors,
     demoGrabVertex,
+    strapStartVertex: bodyVertsCount,
     mesh,
     setSheer,
     dispose() {

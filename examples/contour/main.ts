@@ -2,16 +2,17 @@
  * Contour — Interactive Fitted Garment & Soft-Tissue Body Deformation Studio.
  *
  * Showcases `nedo-web-sim` v0.7.0's deformable character body (`addAnimatedBody`),
- * live surface attachments (`addSurfaceAttachment`), O(1) GPU stiffness updates
- * (`setTargetStiffness`), and two-way cloth ↔ body contact + DAT:
+ * O(1) GPU stiffness updates (`setTargetStiffness`), and two-way cloth ↔ body contact + DAT:
  *
  *   - Reuses ONLY `dancer-model.glb` as the sculpted human figure, posed calmly in
- *     a sunlit architectural fitting studio.
- *   - Exact ray-fitted tailored bodice (and optional high-compression waist corset)
- *     built directly onto the figure's live deformable torso contour.
+ *     a sunlit architectural fitting studio with deformable `AnimatedBody` coverage
+ *     from mid-lower thighs through hips, waist, bust, and shoulders.
+ *   - Exact ray-fitted 100% freely simulated mid-thigh sheath dress (plus optional
+ *     high-compression cinched dress) with unpinned woven shoulder straps built
+ *     directly onto the figure's live deformable body contour.
  *   - Direct pointer grabbing & pulling of a natural handful of fitted cloth
- *     visibly wraps, cinches, and indents the character's soft-tissue torso mesh
- *     in real time, rebounding elastically on release.
+ *     visibly wraps, cinches, and indents the character's soft-tissue waist, hips,
+ *     and thighs in real time with zero body penetration, rebounding elastically on release.
  */
 import * as THREE from 'three/webgpu';
 import {
@@ -40,17 +41,17 @@ import {
 
 type InspectionView = 'studio' | 'sheer' | 'indent';
 
-const FIXED_DT = 1 / 150;
+const FIXED_DT = 1 / 120;
 const RIGID_STIFFNESS = 18000;
 const DEFORMABLE_MEMBRANE_STIFFNESS = 18;
 const ATTACHMENT_STIFFNESS = 95;
 const ATTACHMENT_DAMPING = 1.5;
 
-const GRAB_STIFFNESS = 340;
-const GRAB_MAX_FORCE = 30;
+const GRAB_STIFFNESS = 300;
+const GRAB_MAX_FORCE = 22;
 const GRAB_DAMPING = 2.4;
 const GRAB_RADIUS_M = 0.076;
-const GRAB_MAX_PULL_M = 0.30;
+const GRAB_MAX_PULL_M = 0.28;
 
 const panelMsg = document.getElementById('panel-msg') as HTMLParagraphElement;
 const statsEl = document.getElementById('stats') as HTMLDivElement;
@@ -192,19 +193,19 @@ async function boot(): Promise<void> {
         fixedDt: FIXED_DT,
         maxSubsteps: 3,
         kinematicInterpolation: true,
-        solverIterations: 6,
+        solverIterations: 5,
         initialization: 'inertial',
         contact: {
           selfContact: true,
           dat: true,
           analyticSurfaceContact: true,
-          clothContactRadius: 0.0024,
-          clothContactStiffness: 2000,
-          bodyContactRadius: 0.0045,
-          bodyContactStiffness: 3600,
-          queryRadius: 0.0135,
-          vtPairCapacity: 262_144,
-          eePairCapacity: 524_288,
+          clothContactRadius: 0.0026,
+          clothContactStiffness: 2400,
+          bodyContactRadius: 0.0060,
+          bodyContactStiffness: 8000,
+          queryRadius: 0.0160,
+          vtPairCapacity: 327_680,
+          eePairCapacity: 655_360,
         },
         preloadPipelines: ['cloth', 'selfContact', 'animatedBody', 'analyticSurface'],
       }),
@@ -246,7 +247,7 @@ async function boot(): Promise<void> {
   let breathTime = 0;
   const breathEnabled = true;
 
-  // Deformable character torso (AnimatedBody, group 0, open top/bottom seams pinned watertightly!)
+  // Deformable character body (mid-thighs -> hips -> waist -> bust -> shoulders, group 0, open seams pinned!)
   const torsoBody: AnimatedBody = world.addAnimatedBody({
     positions: figure.initialPositions,
     triangles: figure.triangles,
@@ -255,11 +256,11 @@ async function boot(): Promise<void> {
     regularization: currentReg,
     vertexStiffnessScale: figure.vertexStiffnessScale,
     pinnedVertices: figure.boundaryVertices,
-    friction: 0.48,
-    contactRadius: 0.0045,
+    friction: 0.72,
+    contactRadius: 0.0060,
     selfContact: false,
     solverGroup: 0,
-    label: 'deformable-torso',
+    label: 'deformable-body',
   });
 
   const torsoBinding = createThreeBinding({
@@ -601,29 +602,30 @@ async function boot(): Promise<void> {
       pinnedVertices: data.pinnedVertices,
       material: {
         triKe: userFabricTension,
-        triKa: userFabricTension * 2.1,
+        triKa: userFabricTension * 2.2,
         edgeKe: 0.0028,
-        density: 0.26,
+        density: 0.24,
         dampingRate: 1.5,
-        strainDamping: 0.0022,
-        friction: 0.62,
+        strainDamping: 0.0024,
+        friction: 0.72,
         clothFriction: 0.36,
       },
       selfContact: true,
       solverGroup: 1,
       label: style === 'dress' ? 'sheath-dress' : 'cinched-dress',
     });
-    // Start cleanly at +7.0 mm penetration-free clearance outside the figure & all colliders
+    // Start cleanly at +7.4 mm penetration-free clearance outside the entire deformable body & colliders
     body.reset(data.initialPositions);
-    // Lock shoulder-crest fixture pins cleanly at their exact initial shoulder positions
-    const pinTargetsInit = new Float32Array(data.pinnedVertices.length * 3);
-    for (let k = 0; k < data.pinnedVertices.length; k++) {
-      const v = data.pinnedVertices[k];
-      pinTargetsInit[k * 3] = data.initialPositions[v * 3];
-      pinTargetsInit[k * 3 + 1] = data.initialPositions[v * 3 + 1];
-      pinTargetsInit[k * 3 + 2] = data.initialPositions[v * 3 + 2];
+    if (data.pinnedVertices.length > 0) {
+      const pinTargetsInit = new Float32Array(data.pinnedVertices.length * 3);
+      for (let k = 0; k < data.pinnedVertices.length; k++) {
+        const v = data.pinnedVertices[k];
+        pinTargetsInit[k * 3] = data.initialPositions[v * 3];
+        pinTargetsInit[k * 3 + 1] = data.initialPositions[v * 3 + 1];
+        pinTargetsInit[k * 3 + 2] = data.initialPositions[v * 3 + 2];
+      }
+      body.setPinTargets(data.pinnedVertices, pinTargetsInit, { teleport: true });
     }
-    body.setPinTargets(data.pinnedVertices, pinTargetsInit, { teleport: true });
     garmentBody = body;
 
     for (const spec of data.attachments) {
@@ -820,20 +822,37 @@ async function boot(): Promise<void> {
     };
   }
 
-  // Exact cloth-vs-torso penetration check (for automated Playwright verification)
+  // Exact FULL-GARMENT cloth-vs-body penetration check across 100% of bodice, mid-thigh skirt, AND shoulder straps!
   async function checkPenetration(): Promise<{
     minClearanceMm: number;
     penetratedClothVerts: number;
     minColliderClearanceMm: number;
     maxBoundaryGapMm: number;
+    maxStrapGapMm: number;
+    intersectingTriPairs: number;
+    worstClothVert: number;
+    worstClothPos: [number, number, number];
+    worstClothDistMm: number;
   }> {
-    if (!garmentBody) return { minClearanceMm: 0, penetratedClothVerts: 0, minColliderClearanceMm: 0, maxBoundaryGapMm: 0 };
+    if (!garmentBody || !garmentData) {
+      return {
+        minClearanceMm: 0,
+        penetratedClothVerts: 0,
+        minColliderClearanceMm: 0,
+        maxBoundaryGapMm: 0,
+        maxStrapGapMm: 0,
+        intersectingTriPairs: 0,
+        worstClothVert: -1,
+        worstClothPos: [0, 0, 0],
+        worstClothDistMm: 0,
+      };
+    }
     const [gPos, tPos] = await Promise.all([garmentBody.readPositions(), torsoBody.readPositions()]);
     const tTris = figure.triangles;
     const tTriCount = tTris.length / 3;
     const gVerts = garmentBody.vertexCount;
 
-    // Precompute torso triangle centroids & outward unit normals
+    // Precompute deformable body triangle centroids & outward unit normals (covers thighs, torso, bust, AND shoulders!)
     const cX = new Float32Array(tTriCount);
     const cY = new Float32Array(tTriCount);
     const cZ = new Float32Array(tTriCount);
@@ -860,41 +879,53 @@ async function boot(): Promise<void> {
 
     let minGap = Infinity;
     let penVerts = 0;
+    let worstClothVert = -1;
+    let worstClothPos: [number, number, number] = [0, 0, 0];
+    let worstClothDist = 0;
     let minColliderGap = Infinity;
     let colliderPenVerts = 0;
+    let maxStrapDist = 0;
+    const bodyRingCount = garmentData.strapStartVertex;
     for (let i = 0; i < gVerts; i++) {
       const px = gPos[i * 3];
       const py = gPos[i * 3 + 1];
       const pz = gPos[i * 3 + 2];
-      // Check against all static outer + inset inner skeletal colliders
+      // Check against all inset core + static arm/neck/head colliders
       const cDist = figure.signedDistanceToColliders(px, py, pz);
       if (cDist < minColliderGap) minColliderGap = cDist;
       if (cDist < -0.003) colliderPenVerts++;
 
-      // Check against deformable torso triangles ONLY for cloth vertices within the deformable Y band
-      if (py >= 0.92 && py <= 1.38) {
-        let bestD2 = Infinity;
-        let bestT = 0;
-        for (let t = 0; t < tTriCount; t++) {
-          const dx = px - cX[t];
-          const dy = py - cY[t];
-          const dz = pz - cZ[t];
-          const d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 < bestD2) {
-            bestD2 = d2;
-            bestT = t;
-          }
+      // Check EVERY single cloth vertex (skirt thighs, waist, bust, AND shoulder straps!) against live AnimatedBody!
+      let bestD2 = Infinity;
+      let bestT = 0;
+      for (let t = 0; t < tTriCount; t++) {
+        const dx = px - cX[t];
+        const dy = py - cY[t];
+        const dz = pz - cZ[t];
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestT = t;
         }
-        const signed =
-          (px - cX[bestT]) * nX[bestT] +
-          (py - cY[bestT]) * nY[bestT] +
-          (pz - cZ[bestT]) * nZ[bestT];
-        if (signed < minGap) minGap = signed;
-        if (signed < -0.003) penVerts++;
+      }
+      const signed =
+        (px - cX[bestT]) * nX[bestT] +
+        (py - cY[bestT]) * nY[bestT] +
+        (pz - cZ[bestT]) * nZ[bestT];
+      if (signed < minGap) {
+        minGap = signed;
+        worstClothVert = i;
+        worstClothPos = [px, py, pz];
+        worstClothDist = Math.sqrt(bestD2);
+      }
+      if (signed < -0.0025) penVerts++;
+      if (i >= bodyRingCount) {
+        const d = Math.sqrt(bestD2);
+        if (d > maxStrapDist) maxStrapDist = d;
       }
     }
 
-    // Verify open top/bottom torso seams stay 0.000 mm watertight against target pose
+    // Verify all open body seams stay 0.000 mm watertight against target pose
     let maxGap = 0;
     const tgt = figure.currentTargets;
     for (let k = 0; k < figure.boundaryVertices.length; k++) {
@@ -907,11 +938,71 @@ async function boot(): Promise<void> {
       if (d > maxGap) maxGap = d;
     }
 
+    // Also count exact body-vs-cloth piercing triangles (catches ANY thigh/waist/bust/shoulder poke-through!)
+    const gTris = garmentData.triangles;
+    const gTriCount = gTris.length / 3;
+    const gMinX = new Float32Array(gTriCount), gMaxX = new Float32Array(gTriCount);
+    const gMinY = new Float32Array(gTriCount), gMaxY = new Float32Array(gTriCount);
+    const gMinZ = new Float32Array(gTriCount), gMaxZ = new Float32Array(gTriCount);
+    for (let gt = 0; gt < gTriCount; gt++) {
+      const a = gTris[gt * 3] * 3, b = gTris[gt * 3 + 1] * 3, c = gTris[gt * 3 + 2] * 3;
+      gMinX[gt] = Math.min(gPos[a], gPos[b], gPos[c]); gMaxX[gt] = Math.max(gPos[a], gPos[b], gPos[c]);
+      gMinY[gt] = Math.min(gPos[a + 1], gPos[b + 1], gPos[c + 1]); gMaxY[gt] = Math.max(gPos[a + 1], gPos[b + 1], gPos[c + 1]);
+      gMinZ[gt] = Math.min(gPos[a + 2], gPos[b + 2], gPos[c + 2]); gMaxZ[gt] = Math.max(gPos[a + 2], gPos[b + 2], gPos[c + 2]);
+    }
+    const segHitsTri = (
+      ox: number, oy: number, oz: number,
+      ex: number, ey: number, ez: number,
+      ax: number, ay: number, az: number,
+      bx: number, by: number, bz: number,
+      cx: number, cy: number, cz: number,
+    ): boolean => {
+      const dx = ex - ox, dy = ey - oy, dz = ez - oz;
+      const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+      const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+      const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+      const det = e1x * px + e1y * py + e1z * pz;
+      if (Math.abs(det) < 1e-12) return false;
+      const inv = 1 / det;
+      const tx = ox - ax, ty = oy - ay, tz = oz - az;
+      const u = (tx * px + ty * py + tz * pz) * inv;
+      if (u < 1e-4 || u > 1 - 1e-4) return false;
+      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) * inv;
+      if (v < 1e-4 || u + v > 1 - 1e-4) return false;
+      const tHit = (e2x * qx + e2y * qy + e2z * qz) * inv;
+      return tHit > 1e-4 && tHit < 1 - 1e-4;
+    };
+    let intersectingPairs = 0;
+    for (let bt = 0; bt < tTriCount; bt++) {
+      const ba = tTris[bt * 3] * 3, bb = tTris[bt * 3 + 1] * 3, bc = tTris[bt * 3 + 2] * 3;
+      const bMinX = Math.min(tPos[ba], tPos[bb], tPos[bc]), bMaxX = Math.max(tPos[ba], tPos[bb], tPos[bc]);
+      const bMinY = Math.min(tPos[ba + 1], tPos[bb + 1], tPos[bc + 1]), bMaxY = Math.max(tPos[ba + 1], tPos[bb + 1], tPos[bc + 1]);
+      const bMinZ = Math.min(tPos[ba + 2], tPos[bb + 2], tPos[bc + 2]), bMaxZ = Math.max(tPos[ba + 2], tPos[bb + 2], tPos[bc + 2]);
+      for (let gt = 0; gt < gTriCount; gt++) {
+        if (bMaxX < gMinX[gt] || bMinX > gMaxX[gt] || bMaxY < gMinY[gt] || bMinY > gMaxY[gt] || bMaxZ < gMinZ[gt] || bMinZ > gMaxZ[gt]) continue;
+        const ga = gTris[gt * 3] * 3, gb = gTris[gt * 3 + 1] * 3, gc = gTris[gt * 3 + 2] * 3;
+        const hit =
+          segHitsTri(tPos[ba], tPos[ba + 1], tPos[ba + 2], tPos[bb], tPos[bb + 1], tPos[bb + 2], gPos[ga], gPos[ga + 1], gPos[ga + 2], gPos[gb], gPos[gb + 1], gPos[gb + 2], gPos[gc], gPos[gc + 1], gPos[gc + 2]) ||
+          segHitsTri(tPos[bb], tPos[bb + 1], tPos[bb + 2], tPos[bc], tPos[bc + 1], tPos[bc + 2], gPos[ga], gPos[ga + 1], gPos[ga + 2], gPos[gb], gPos[gb + 1], gPos[gb + 2], gPos[gc], gPos[gc + 1], gPos[gc + 2]) ||
+          segHitsTri(tPos[bc], tPos[bc + 1], tPos[bc + 2], tPos[ba], tPos[ba + 1], tPos[ba + 2], gPos[ga], gPos[ga + 1], gPos[ga + 2], gPos[gb], gPos[gb + 1], gPos[gb + 2], gPos[gc], gPos[gc + 1], gPos[gc + 2]) ||
+          segHitsTri(gPos[ga], gPos[ga + 1], gPos[ga + 2], gPos[gb], gPos[gb + 1], gPos[gb + 2], tPos[ba], tPos[ba + 1], tPos[ba + 2], tPos[bb], tPos[bb + 1], tPos[bb + 2], tPos[bc], tPos[bc + 1], tPos[bc + 2]) ||
+          segHitsTri(gPos[gb], gPos[gb + 1], gPos[gb + 2], gPos[gc], gPos[gc + 1], gPos[gc + 2], tPos[ba], tPos[ba + 1], tPos[ba + 2], tPos[bb], tPos[bb + 1], tPos[bb + 2], tPos[bc], tPos[bc + 1], tPos[bc + 2]) ||
+          segHitsTri(gPos[gc], gPos[gc + 1], gPos[gc + 2], gPos[ga], gPos[ga + 1], gPos[ga + 2], tPos[ba], tPos[ba + 1], tPos[ba + 2], tPos[bb], tPos[bb + 1], tPos[bb + 2], tPos[bc], tPos[bc + 1], tPos[bc + 2]);
+        if (hit) intersectingPairs++;
+      }
+    }
+
     return {
       minClearanceMm: (minGap === Infinity ? 0 : minGap) * 1000,
       penetratedClothVerts: penVerts + colliderPenVerts,
       minColliderClearanceMm: (minColliderGap === Infinity ? 0 : minColliderGap) * 1000,
       maxBoundaryGapMm: maxGap * 1000,
+      maxStrapGapMm: maxStrapDist * 1000,
+      intersectingTriPairs: intersectingPairs,
+      worstClothVert,
+      worstClothPos,
+      worstClothDistMm: worstClothDist * 1000,
     };
   }
 
@@ -1004,7 +1095,15 @@ async function boot(): Promise<void> {
     get stepCount() { return world.getStats().stepCount; },
     get torsoVertCount() { return torsoBody.vertexCount; },
     get garmentVertCount() { return garmentBody?.vertexCount ?? 0; },
+    get garmentPinnedCount() { return garmentData?.pinnedVertices.length ?? 0; },
+    get garmentAttachmentCount() { return attachments.length; },
     get style() { return currentStyle; },
+    setCameraView: (pos: [number, number, number], target: [number, number, number]) => {
+      camera.position.set(pos[0], pos[1], pos[2]);
+      controls.target.set(target[0], target[1], target[2]);
+      controls.update();
+      renderer.render(scene, camera);
+    },
     get grabbing() { return activeGrab !== null; },
     gpuErrors,
     get nanEvents() { return nanEvents; },
@@ -1034,18 +1133,20 @@ async function boot(): Promise<void> {
       delta: [number, number, number],
       substeps = 120,
       bypassTargetClamp = false,
+      startX = 0.04,
+      frontOnly = true,
     ) => {
       if (!garmentBody || !garmentData) return null;
       const gPos = await garmentBody.readPositions();
       liveGarmentPos.set(gPos);
-      // Pick closest front-facing non-pinned vertex near startY
+      // Pick closest non-pinned vertex near (startX, startY)
       let bestV = garmentData.demoGrabVertex;
       let bestScore = Infinity;
       for (let v = 0; v < garmentBody.vertexCount; v++) {
         if (garmentData.pinnedSet.has(v)) continue;
         const vx = gPos[v * 3], vy = gPos[v * 3 + 1], vz = gPos[v * 3 + 2];
-        if (vz < 0.01) continue;
-        const sc = Math.abs(vy - startY) * 2.0 + Math.abs(vx - 0.04);
+        if (frontOnly && vz < 0.01) continue;
+        const sc = Math.abs(vy - startY) * 2.0 + Math.abs(vx - startX);
         if (sc < bestScore) { bestScore = sc; bestV = v; }
       }
       const orig = new THREE.Vector3(gPos[bestV * 3], gPos[bestV * 3 + 1], gPos[bestV * 3 + 2]);
@@ -1063,12 +1164,33 @@ async function boot(): Promise<void> {
         setGrabWorldTarget(tgt);
       }
       await stepFixed(substeps);
+      const grabbedVertexMoveMm = Math.hypot(
+        liveGarmentPos[bestV * 3] - orig.x,
+        liveGarmentPos[bestV * 3 + 1] - orig.y,
+        liveGarmentPos[bestV * 3 + 2] - orig.z,
+      ) * 1000;
+      // Locate peak body deformation vertex for exact spatial diagnostics
+      const bodyTgt = figure.currentTargets;
+      let worstBodyIdx = 0;
+      let worstBodyD = 0;
+      for (let i = 0; i < torsoBody.vertexCount; i++) {
+        const o = i * 3;
+        const d = Math.hypot(liveTorsoPos[o] - bodyTgt[o], liveTorsoPos[o + 1] - bodyTgt[o + 1], liveTorsoPos[o + 2] - bodyTgt[o + 2]);
+        if (d > worstBodyD) { worstBodyD = d; worstBodyIdx = i; }
+      }
+      const wo = worstBodyIdx * 3;
+      const worstBody = {
+        idx: worstBodyIdx,
+        devMm: worstBodyD * 1000,
+        pos: [liveTorsoPos[wo], liveTorsoPos[wo + 1], liveTorsoPos[wo + 2]] as [number, number, number],
+        tgt: [bodyTgt[wo], bodyTgt[wo + 1], bodyTgt[wo + 2]] as [number, number, number],
+      };
       const [pen, metrics, diag] = await Promise.all([
         checkPenetration(),
         torsoBody.readDeformationMetrics(),
         world.readDiagnostics(),
       ]);
-      return { pen, metrics, diag };
+      return { pen, metrics, diag, grabbedVertex: bestV, grabbedVertexMoveMm, worstBody };
     },
     getGarmentScreenPoint,
     stepFixed,
@@ -1077,6 +1199,9 @@ async function boot(): Promise<void> {
     diagnostics: () => world.readDiagnostics(),
     reset: () => mountGarment(currentStyle),
     renderNow: () => {
+      const m = computeLiveMetricsFromArrays();
+      mMaxEl.textContent = `${m.maxMm.toFixed(1)} mm`;
+      mVertsEl.textContent = `${m.indentedVerts} verts`;
       controls.update();
       renderer.render(scene, camera);
     },

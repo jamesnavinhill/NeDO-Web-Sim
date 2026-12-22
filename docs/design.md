@@ -637,7 +637,7 @@ nedo-web-sim/
 │   ├── mecanique/                      # NeDORigid: PD gripper + soft ball, grabbable pendulum + silk, weight + cushion
 │   ├── cascade/                        # Multi-instance sunlit atrium: 40 pooled orbs + linen hammock + 38 colliders + RenderPipeline/GTAO/Bloom/AgX
 │   ├── dancer/                         # Full-length unified silk satin gown + sheer chiffon cape on a 48-collider animated dancer (kinematicInterpolation + swept DAT + analyticSurfaceContact)
-│   ├── contour/                        # Interactive sunlit fitting studio: mid-thigh strapped sheath & cinched dresses on deformable figure with 16-capsule skeletal core, handful grab body deformation, sheer/TSL contour views & A/B rigid toggle
+│   ├── contour/                        # Interactive sunlit fitting studio: 100% freely simulated mid-thigh strapped sheath & cinched dresses (unpinned straps) on deformable thighs-to-shoulders figure with 13-capsule inset skeletal core, handful grab body deformation, sheer/TSL contour views & A/B rigid toggle
 │   └── shared/hud.css                  # Shared showcase HUD styling
 ├── tests/
 │   ├── fixtures/                       # Golden PyTorch / PR #8 parity JSON fixtures

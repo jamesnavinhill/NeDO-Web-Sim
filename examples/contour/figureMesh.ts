@@ -1,22 +1,23 @@
 /**
  * Standalone human figure loader (`../dancer/dancer-model.glb`) and watertight
- * deformable torso extractor + full anatomical collider armature for Contour.
+ * deformable body extractor (mid-thighs -> hips -> waist -> bust -> shoulders)
+ * + deeply inset anatomical skeletal-core armature for Contour.
  *
  * - Reuses ONLY the GLB human mesh asset (zero dance clips or dancer-demo code).
  * - Poses the Mixamo skeleton into a calm, unobstructed editorial A-pose so
- *   the shoulders, bust, ribs, waist, hips, and mid-thighs are accessible 360°
+ *   the shoulders, collarbones, bust, ribs, waist, hips, and thighs are accessible 360°
  *   for interactive garment grabbing & soft-tissue deformation.
- * - Extracts the torso/waist/pelvis patch (`by in [0.485, 0.790]`), removes those
- *   triangles from the static `SkinnedMesh` (zero z-fighting), welds UV seams,
- *   and pins the exact top & bottom open boundary rings (`pinnedVertices`) so
- *   seams stay 0.000 mm watertight.
- * - Builds a complete, gap-free two-layer analytic collider rig:
- *     1) Flush static colliders sealing the head, neck, collarbones, shoulders,
- *        upper arms, pelvic bridge, and both thighs down to the knees.
- *     2) Inset inner skeletal-core colliders inside the deformable torso cavity
- *        (inset ~2.8–4.0 cm beneath resting skin) so soft tissue yields deeply
- *        and visibly (~25–35 mm) before stopping solidly on bone — making it
- *        physically impossible to pull cloth through the body or out the back.
+ * - Extracts the entire garment-covered body region (`by in [0.355, 0.875]`, excluding arms & head):
+ *   both thighs down below the dress hem, hips, waist, torso, bust, upper chest, back,
+ *   collarbones, and both shoulders — removes those triangles from the static `SkinnedMesh`
+ *   (zero z-fighting), welds UV seams, and pins only the exact open boundary rings
+ *   (lower thighs, armholes, neck base) via `pinnedVertices` for 0.000 mm watertight seams.
+ * - Every millimeter of the 100% freely simulated dress (including mid-thigh skirt AND
+ *   unpinned shoulder straps!) collides two-way with real deformable `AnimatedBody` triangles
+ *   via exact VT + EE contact + separating-plane DAT (zero thigh/shoulder poke-through!).
+ * - Deeply inset inner skeletal-core capsules (~2.0–3.2 cm beneath skin inside clavicle,
+ *   ribcage, lumbar spine, pelvis, and femurs) stop violent inward thrusts cleanly on bone
+ *   so cloth can never be pulled through the body and out the other side.
  */
 import * as THREE from 'three/webgpu';
 import {
@@ -36,9 +37,9 @@ import { PLINTH_TOP_Y } from './fittingRoom.ts';
 
 export const FIGURE_SCALE = 1.70;
 
-/** Bind-pose normalized Y range covering full hips -> waist -> upper bust, cleanly clear of armpits & crotch. */
-const TORSO_BIND_Y_MIN = 0.485;
-const TORSO_BIND_Y_MAX = 0.790;
+/** Bind-pose normalized Y range covering mid-lower thighs (~0.705 m) -> hips -> waist -> bust -> shoulders (~1.525 m). */
+const BODY_BIND_Y_MIN = 0.370;
+const BODY_BIND_Y_MAX = 0.865;
 
 export interface StaticBodyColliderSpec {
   readonly a: [number, number, number];
@@ -225,29 +226,39 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   }
 
   const armBoneIndices = new Set<number>();
+  const headBoneIndices = new Set<number>();
   skeleton.bones.forEach((b, bi) => {
     const short = b.name.replace(/^mixamorig[:_]?/i, '');
     if (/^(Left|Right)(Arm|ForeArm|Hand)/.test(short)) {
       armBoneIndices.add(bi);
+    } else if (/^Head/.test(short)) {
+      headBoneIndices.add(bi);
     }
   });
 
   const srcVertCount = posAttr.count;
   const isArmVert = new Uint8Array(srcVertCount);
-  const inTorsoVert = new Uint8Array(srcVertCount);
+  const inDeformBodyVert = new Uint8Array(srcVertCount);
   for (let i = 0; i < srcVertCount; i++) {
     let armW = 0;
-    if (armBoneIndices.has(skinIdxAttr.getX(i))) armW += skinWgtAttr.getX(i);
-    if (armBoneIndices.has(skinIdxAttr.getY(i))) armW += skinWgtAttr.getY(i);
-    if (armBoneIndices.has(skinIdxAttr.getZ(i))) armW += skinWgtAttr.getZ(i);
-    if (armBoneIndices.has(skinIdxAttr.getW(i))) armW += skinWgtAttr.getW(i);
-    if (armW >= 0.25) {
+    let headW = 0;
+    const i0 = skinIdxAttr.getX(i), i1 = skinIdxAttr.getY(i), i2 = skinIdxAttr.getZ(i), i3 = skinIdxAttr.getW(i);
+    const w0 = skinWgtAttr.getX(i), w1 = skinWgtAttr.getY(i), w2 = skinWgtAttr.getZ(i), w3 = skinWgtAttr.getW(i);
+    if (armBoneIndices.has(i0)) armW += w0;
+    if (armBoneIndices.has(i1)) armW += w1;
+    if (armBoneIndices.has(i2)) armW += w2;
+    if (armBoneIndices.has(i3)) armW += w3;
+    if (headBoneIndices.has(i0)) headW += w0;
+    if (headBoneIndices.has(i1)) headW += w1;
+    if (headBoneIndices.has(i2)) headW += w2;
+    if (headBoneIndices.has(i3)) headW += w3;
+    if (armW >= 0.45) {
       isArmVert[i] = 1;
       continue;
     }
     const by = posAttr.getY(i);
-    if (by >= TORSO_BIND_Y_MIN && by <= TORSO_BIND_Y_MAX) {
-      inTorsoVert[i] = 1;
+    if (headW < 0.10 && by >= BODY_BIND_Y_MIN && by <= BODY_BIND_Y_MAX) {
+      inDeformBodyVert[i] = 1;
     }
   }
 
@@ -283,14 +294,14 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   const fullBodyPositions = allPosedPos;
   const fullBodyTriangles = Uint32Array.from(fullBodyTrisList);
 
-  // Extract largest connected component of deformable torso triangles
+  // Extract largest connected component of deformable body triangles (mid-thighs -> torso -> shoulders)
   const candTri = new Uint8Array(srcTriCount);
   const vertAdj: number[][] = Array.from({ length: srcVertCount }, () => []);
   for (let t = 0; t < srcTriCount; t++) {
     const a = srcIdx[t * 3];
     const b = srcIdx[t * 3 + 1];
     const c = srcIdx[t * 3 + 2];
-    if (inTorsoVert[a] && inTorsoVert[b] && inTorsoVert[c]) {
+    if (inDeformBodyVert[a] && inDeformBodyVert[b] && inDeformBodyVert[c]) {
       candTri[t] = 1;
       vertAdj[a].push(t);
       vertAdj[b].push(t);
@@ -445,17 +456,11 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     }
   }
 
-  // Plush anatomical compliance profile: super-yielding waist, flanks, midriff & hips
-  // with smooth 2-ring collar transition to the watertight pinned seams (max ratio <= 2.4x).
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (let i = 0; i < numVerts; i++) {
-    const y = welded.simPositions[i * 3 + 1];
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-  }
-  const spanY = Math.max(maxY - minY, 1e-4);
-
+  // Plush anatomical compliance profile across thighs -> hips -> waist -> bust -> shoulders:
+  //   - Waist / flanks / midriff / hips / thighs: super plush & deeply yielding (0.68x..0.95x)
+  //   - Collarbones / trapezius shoulders: realistic bone-backed support (1.30x..1.45x) so unpinned straps
+  //     drape smoothly and gently indent the shoulders without sinking through bone
+  //   - Open boundary rings (lower thighs, armholes, neck): ring 0 pinned (0.000 mm seam gap), rings 1-2 smooth collar
   const vertexStiffnessScale = new Float32Array(numVerts);
   for (let i = 0; i < numVerts; i++) {
     const d = borderDist[i];
@@ -464,11 +469,22 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
     } else if (d === 1) {
       vertexStiffnessScale[i] = 1.85;
     } else if (d === 2) {
-      vertexStiffnessScale[i] = 1.20;
+      vertexStiffnessScale[i] = 1.25;
     } else {
-      const fy = (welded.simPositions[i * 3 + 1] - minY) / spanY;
-      const waistSoft = Math.exp(-Math.pow((fy - 0.50) / 0.34, 2));
-      vertexStiffnessScale[i] = 1.08 - 0.42 * waistSoft; // 0.66x plush waist/flanks .. 1.08x upper bust/pelvis
+      const y = welded.simPositions[i * 3 + 1];
+      if (y > 1.385) {
+        // Upper chest / sternum / clavicle / trapezius shoulder bone-backed support
+        const t = Math.min(1, (y - 1.385) / 0.115);
+        vertexStiffnessScale[i] = 1.05 + 0.75 * t; // 1.05x upper bust -> 1.80x collarbone/shoulder crest
+      } else if (y < 0.96) {
+        // Soft plush thighs & lower hips (visibly yield under skirt stretch instead of poking!)
+        const t = Math.min(1, (0.96 - y) / 0.24);
+        vertexStiffnessScale[i] = 0.88 - 0.12 * t; // 0.88x hip -> 0.76x plush thigh
+      } else {
+        // Ultra-plush waist, midriff, flanks, ribs & bust
+        const waistSoft = Math.exp(-Math.pow((y - 1.20) / 0.14, 2));
+        vertexStiffnessScale[i] = 1.00 - 0.32 * waistSoft; // 0.68x waist .. 1.00x bust/hips
+      }
     }
   }
 
@@ -581,57 +597,47 @@ export async function loadFittingFigure(scene: THREE.Scene): Promise<FittingFigu
   const rThighHi = measureThighBand(-1, 0.78, 0.89);
   const rThighLo = measureThighBand(-1, 0.65, 0.78);
 
-  // ── Layer A: Flush static outer colliders (head, neck, clavicles, shoulders, arms, pelvic bridge, tapered thighs)
+  // ── Layer A: Static outer colliders strictly OUTSIDE the deformable AnimatedBody patch
+  // (head, upper neck, upper arms, and lower knees below y = 0.705 m).
+  // All dress-covered anatomy (both thighs, hips, torso, bust, collarbones, shoulders) is now
+  // 100% real deformable `AnimatedBody` triangles — ZERO static outer capsules competing with the dress!
   guardColliders.push(
-    { label: 'head', a: [pHead[0], pHead[1] + 0.005, pHead[2] + 0.005], b: [pHead[0], pHead[1] + 0.075, pHead[2] + 0.005], radius: 0.074 },
-    { label: 'neck', a: [pNeck[0], pNeck[1] - 0.050, pNeck[2]], b: [pHead[0], pHead[1], pHead[2]], radius: 0.048 },
-    // Wide upper chest & clavicle seal directly across the static zone above the deformable torso rim
-    { label: 'clavicle-bar', a: [cx - 0.102, pSpine2[1] + 0.088, -0.062], b: [cx + 0.102, pSpine2[1] + 0.088, -0.062], radius: 0.056 },
-    // Left & right trapezius / shoulder domes (support the shoulder straps cleanly!)
-    { label: 'shoulder-left', a: [cx + 0.028, pLArm[1] - 0.004, -0.078], b: [pLArm[0] - 0.008, pLArm[1] - 0.008, -0.078], radius: 0.047 },
-    { label: 'shoulder-right', a: [cx - 0.028, pRArm[1] - 0.004, -0.078], b: [pRArm[0] + 0.008, pRArm[1] - 0.008, -0.078], radius: 0.047 },
-    // Upper arms
-    { label: 'arm-left', a: [pLArm[0], pLArm[1], pLArm[2]], b: [pLFore[0], pLFore[1], pLFore[2]], radius: 0.042 },
-    { label: 'arm-right', a: [pRArm[0], pRArm[1], pRArm[2]], b: [pRFore[0], pRFore[1], pRFore[2]], radius: 0.042 },
-    // Pelvic bridge sealing the crotch gap below the deformable torso seam
-    { label: 'pelvic-bridge', a: [cx - 0.066, pHips[1] - 0.086, -0.044], b: [cx + 0.066, pHips[1] - 0.086, -0.044], radius: 0.056 },
-    // Sleek tapered left & right thigh capsules nested inside the natural hip-to-thigh curve (zero saddlebag bulge & zero skin poke!)
-    {
-      label: 'thigh-upper-left',
-      a: [lThighHi.cx, 0.885, lThighHi.cz],
-      b: [lThighLo.cx, 0.760, lThighLo.cz],
-      radius: lThighHi.r - 0.001,
-    },
-    {
-      label: 'thigh-lower-left',
-      a: [lThighLo.cx, 0.760, lThighLo.cz],
-      b: [pLKnee[0], pLKnee[1], pLKnee[2]],
-      radius: lThighLo.r + 0.001,
-    },
-    {
-      label: 'thigh-upper-right',
-      a: [rThighHi.cx, 0.885, rThighHi.cz],
-      b: [rThighLo.cx, 0.760, rThighLo.cz],
-      radius: rThighHi.r - 0.001,
-    },
-    {
-      label: 'thigh-lower-right',
-      a: [rThighLo.cx, 0.760, rThighLo.cz],
-      b: [pRKnee[0], pRKnee[1], pRKnee[2]],
-      radius: rThighLo.r + 0.001,
-    },
+    { label: 'head', a: [pHead[0], pHead[1] + 0.008, pHead[2] + 0.005], b: [pHead[0], pHead[1] + 0.075, pHead[2] + 0.005], radius: 0.074 },
+    { label: 'neck', a: [pNeck[0], 1.530, pNeck[2]], b: [pHead[0], pHead[1], pHead[2]], radius: 0.044 },
+    // Upper arms starting cleanly outside the deformable shoulder boundary
+    { label: 'arm-left', a: [pLArm[0] + 0.015, pLArm[1] - 0.015, pLArm[2]], b: [pLFore[0], pLFore[1], pLFore[2]], radius: 0.040 },
+    { label: 'arm-right', a: [pRArm[0] - 0.015, pRArm[1] - 0.015, pRArm[2]], b: [pRFore[0], pRFore[1], pRFore[2]], radius: 0.040 },
+    // Lower legs cleanly below the deformable mid-lower thigh seam (y < 0.705 m)
+    { label: 'knee-left', a: [lThighLo.cx, 0.675, lThighLo.cz], b: [pLKnee[0], pLKnee[1], pLKnee[2]], radius: 0.050 },
+    { label: 'knee-right', a: [rThighLo.cx, 0.675, rThighLo.cz], b: [pRKnee[0], pRKnee[1], pRKnee[2]], radius: 0.050 },
   );
 
-  // ── Layer B: Tight anatomical inner skeletal core inside deformable torso cavity (~2.2–3.0 cm beneath skin!)
-  // Wide overlapping twin lumbar pillars seal the full waist width (zero sideways bypass corridor!).
+  // ── Layer B: Deeply inset anatomical inner skeletal core (~2.0–3.2 cm BENEATH deformable skin!)
+  // Gives plush soft-tissue yield across shoulders, chest, waist, hips, and thighs while stopping
+  // violent inward/upward thrusts solidly on bone so cloth can NEVER be pulled through the body!
   guardColliders.push(
+    // Inner clavicle / manubrium bone core (~2.0–2.6 cm below shoulder & collarbone skin, prevents sternal collapse!)
+    { label: 'core-clavicle', a: [cx - 0.088, pSpine2[1] + 0.076, -0.050], b: [cx + 0.088, pSpine2[1] + 0.076, -0.050], radius: 0.048 },
+    // Inner ribcage / upper-sternum core (~2.3 cm beneath front sternum & ribs, overlaps smoothly with clavicle)
+    { label: 'core-ribcage', a: [cx - 0.048, pSpine2[1] - 0.004, -0.030], b: [cx + 0.048, pSpine2[1] - 0.004, -0.030], radius: 0.066 },
+    // Twin overlapping inner lumbar/waist pillars (continuous anterior bone wall -> zero waist pull-through!)
+    { label: 'core-lumbar-l', a: [cx + 0.037, pHips[1] + 0.028, -0.021], b: [cx + 0.041, pSpine1[1] + 0.072, -0.033], radius: 0.057 },
+    { label: 'core-lumbar-r', a: [cx - 0.037, pHips[1] + 0.028, -0.021], b: [cx - 0.041, pSpine1[1] + 0.072, -0.033], radius: 0.057 },
     // Inner iliac pelvis core
-    { label: 'core-pelvis', a: [cx - 0.070, pHips[1] - 0.014, -0.048], b: [cx + 0.070, pHips[1] - 0.014, -0.048], radius: 0.066 },
-    // Twin overlapping inner lumbar/waist pillars (sum of radii 0.114 m > 0.074 m separation -> continuous anterior wall!)
-    { label: 'core-lumbar-l', a: [cx + 0.037, pHips[1] + 0.028, -0.025], b: [cx + 0.041, pSpine1[1] + 0.072, -0.037], radius: 0.057 },
-    { label: 'core-lumbar-r', a: [cx - 0.037, pHips[1] + 0.028, -0.025], b: [cx - 0.041, pSpine1[1] + 0.072, -0.037], radius: 0.057 },
-    // Inner ribcage / sternum core (overlaps clavicle-bar seamlessly)
-    { label: 'core-ribcage', a: [cx - 0.048, pSpine2[1] - 0.020, -0.048], b: [cx + 0.048, pSpine2[1] - 0.020, -0.048], radius: 0.062 },
+    { label: 'core-pelvis', a: [cx - 0.068, pHips[1] - 0.016, -0.048], b: [cx + 0.068, pHips[1] - 0.016, -0.048], radius: 0.064 },
+    // Deeply inset femur bones inside both deformable thighs (~2.2 cm beneath skin so thighs yield cleanly!)
+    {
+      label: 'core-femur-left',
+      a: [lThighHi.cx, 0.900, lThighHi.cz],
+      b: [lThighLo.cx, 0.700, lThighLo.cz],
+      radius: Math.max(0.032, lThighLo.r - 0.020),
+    },
+    {
+      label: 'core-femur-right',
+      a: [rThighHi.cx, 0.900, rThighHi.cz],
+      b: [rThighLo.cx, 0.700, rThighLo.cz],
+      radius: Math.max(0.032, rThighLo.r - 0.020),
+    },
   );
 
   function signedDistanceToColliders(x: number, y: number, z: number): number {
