@@ -417,6 +417,7 @@ const world = await createWorld({
   preloadPipelines: ['cloth', 'selfContact', 'animatedBody', 'skinning'],
 });
 
+// Active pinned vertices also advance their animation target history, so unpinning does not replay prior motion.
 // 1. Deformable character torso patch: pin open seam rings via `pinnedVertices` (0.000 mm seam gap
 //    without polluting NeDO's group_rms) and keep interior `vertexStiffnessScale` well-conditioned (~0.8x..2.2x)
 const torso = world.addAnimatedBody({
