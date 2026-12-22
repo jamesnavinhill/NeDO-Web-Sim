@@ -556,7 +556,7 @@ export interface SurfaceAttachmentDescriptor {
   barycentric: Vec3Tuple;
   /** Local offset `[tangent, bitangent, normal]` in meters in the host triangle's live orthonormal frame. Default: `[0, 0, 0]`. */
   localOffset?: Vec3Tuple;
-  /** Attachment spring stiffness in N/m. Default: `1000`. */
+  /** Attachment spring stiffness in N/m. Zero removes positional force but preserves non-zero velocity damping. Default: `1000`. */
   stiffness?: number;
   /** Optional maximum force magnitude in Newtons (0 = uncapped). Default: `0`. */
   maxForce?: number;

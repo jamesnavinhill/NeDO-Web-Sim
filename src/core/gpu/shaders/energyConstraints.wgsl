@@ -56,7 +56,7 @@ fn eval_constraints(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (idx < cParams.numSprings) {
     let sp = springs[idx];
-    if (sp.extra.z > 0.5 && sp.targetAndK.w > 0.0 && (bitcast<u32>(candPin[sp.verts.x].w) & 0x8000u) == 0u) {
+    if (sp.extra.z > 0.5 && (sp.targetAndK.w > 0.0 || sp.extra.y > 0.0) && (bitcast<u32>(candPin[sp.verts.x].w) & 0x8000u) == 0u) {
       let w = sp.weights;
       var p = vec3<f32>(0.0);
       var pPrev = vec3<f32>(0.0);

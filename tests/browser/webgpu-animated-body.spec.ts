@@ -6,6 +6,46 @@ test.describe('Deformable Animated Character Bodies (real Chromium WebGPU)', () 
     await page.waitForFunction(() => Boolean(window.__nedoHarness?.ready));
   });
 
+  test('a damping-only surface attachment opposes slip on both backends', async ({ page }) => {
+    const res = await page.evaluate(async () => {
+      const { Nedo } = window.__nedoHarness;
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error('No WebGPU adapter');
+      const device = await adapter.requestDevice();
+      const errors: string[] = [];
+      device.onuncapturederror = (e) => errors.push(e.error.message);
+      async function run(backend: 'cpu-ref' | 'webgpu', damping: number) {
+        const world = await Nedo.createWorld({ backend, device: backend === 'webgpu' ? device : undefined,
+          gravity: [0, 0, 0], fixedDt: 1 / 300, solverIterations: 8,
+          contact: { dat: false, selfContact: false } });
+        try {
+          const skin = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 1, segmentsY: 1 });
+          const clothMesh = Nedo.createClothGrid({ width: 0.2, height: 0.2, segmentsX: 1, segmentsY: 1, center: [0, 0.7, 0] });
+          const host = world.addAnimatedBody({ ...skin, pinnedVertices: [0, 1, 2, 3] });
+          const initialVelocities = new Float32Array(clothMesh.positions.length);
+          for (let i = 0; i < initialVelocities.length; i += 3) initialVelocities[i] = 1;
+          const garment = world.addCloth({ ...clothMesh, initialVelocities, material: { ...Nedo.ClothPresets.silk, dampingRate: 0 } });
+          world.addSurfaceAttachment({ body: garment, surfaceBody: host, vertexIndex: 0, triangleIndex: 0,
+            barycentric: [1, 0, 0], stiffness: 0, damping });
+          world.step(3);
+          return Array.from(await garment.readPositions());
+        } finally { world.dispose(); }
+      }
+      try {
+        const cpuNoDamp = await run('cpu-ref', 0);
+        const cpuDamped = await run('cpu-ref', 1);
+        const gpuNoDamp = await run('webgpu', 0);
+        const gpuDamped = await run('webgpu', 1);
+        await device.queue.onSubmittedWorkDone();
+        return { cpuNoDamp, cpuDamped, gpuNoDamp, gpuDamped, errors };
+      } finally { device.destroy(); }
+    });
+    expect(res.errors).toEqual([]);
+    expect(res.cpuNoDamp[0] - res.cpuDamped[0]).toBeGreaterThan(1e-4);
+    expect(res.gpuNoDamp[0] - res.gpuDamped[0]).toBeGreaterThan(1e-4);
+    for (let i = 0; i < res.gpuDamped.length; i++) expect(res.gpuDamped[i]).toBeCloseTo(res.cpuDamped[i], 4);
+  });
+
   test('matches CPU reference within < 1e-4 across membrane, laplacian, and none modes + live surface attachments', async ({
     page,
   }) => {
